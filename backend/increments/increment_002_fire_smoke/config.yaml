@@ -1,0 +1,11 @@
+weights: weights/best.pt
+image_size: 640
+temporal:
+  interval: 0.2
+  fire_window: 2.0
+  fire_ratio: 0.4
+  fire_fast_confidence: 0.5
+  smoke_confidence: 0.35
+  smoke_window: 3.0
+  smoke_ratio: 0.7
+  end_after: 5.0

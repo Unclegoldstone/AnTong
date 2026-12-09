@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+
+# 运行数据与设备凭据；保留摄像头配置示例
+/data/*
+!/data/cameras.example.json

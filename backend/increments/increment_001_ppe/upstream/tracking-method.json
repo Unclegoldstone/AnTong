@@ -1,0 +1,20 @@
+{
+  "source_directory": "D:\\Projects\\AnTong-增量开发\\Construction-Site-Safety-PPE-Detection",
+  "baseline_commit": "19b73225e5c9b653d4101d4723e591f3e6cae615",
+  "revision_note": "Updated scripts supplied in local working tree; baseline commit alone does not identify these updates.",
+  "files": [
+    {
+      "path": "test_video_tracking.py",
+      "sha256": "27e24ef12735553fa63eba56f99568aa66d668db2b58bcc0aee12035cf8208e6"
+    },
+    {
+      "path": "ppe_tracking_state.py",
+      "sha256": "867b6fd1af2835b3a089b4a69c3bee9617ae0a3e1948c19a8693dd4cfef6fb7c"
+    },
+    {
+      "path": "test_ppe_tracking_state.py",
+      "sha256": "e3879755e179452989ee970dcd3cd058548c883c0fbdabf4983a10550a08fdeb"
+    }
+  ],
+  "adaptation": "Shared predict models, per-task BYTETracker and PPEState; standardized statistics and annotations; no standalone GUI/media copied."
+}

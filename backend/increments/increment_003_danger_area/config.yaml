@@ -1,0 +1,6 @@
+# 权重相对本增量目录；每个选用的模型在首次请求时加载并复用。
+weights:
+  yolo11m: weights/yolo11m.pt
+  yolov8n: weights/yolov8n.pt
+image_size: 640
+# 每输入源的区域、模型、阈值和报警时间由 Settings.dangerArea / tracker 提供。

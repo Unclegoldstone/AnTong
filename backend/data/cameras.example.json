@@ -1,0 +1,9 @@
+[
+  {
+    "id": "ezviz-nvr-channel-1",
+    "name": "萤石录像机通道1",
+    "location": "工地",
+    "online": true,
+    "stream_url": "替换为该通道完整的HTTP-FLV播放地址"
+  }
+]

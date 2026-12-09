@@ -1,0 +1,162 @@
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+from common.schemas import Annotation, IncrementOutput, Metric, TaskRequest
+from common.time_ocr import parse_overlay_time
+from runtime.violation_store import ViolationStore
+from runtime.manager import TaskManager
+from main import app
+
+
+TIME='2026-10-20T08:48:21'
+SAVED='2026-10-22T09:00:00+08:00'
+
+def ocr(value=TIME):
+    model=Mock()
+    model.read.return_value={'value':value,'source':'ocr' if value else 'unrecognized','ocr_text':'2026年10月20日 星期日 08:48:21' if value else '', 'confidence':.98,'roi':[0,0,1,.2],'error':None if value else '未识别'}
+    return model
+
+
+def output(helmet=1,vest=1,sampled=True,increment='increment_001_ppe'):
+    return IncrementOutput(task_id='task',camera_id='camera',increment_id=increment,frame_id=0,timestamp_ms=0,sampled=sampled,
+        statistics=[Metric(key='person',name='当前人数',value=1),Metric(key='no_hardhat',name='未戴安全帽人数',value=helmet),Metric(key='no_safety_vest',name='未穿安全服人数',value=vest)],
+        annotations=[Annotation(id='a',coordinates=(.1,.2,.3,.4),label='测试',class_name='Person',confidence=.9,level='warning')])
+
+
+def task(source_type='file'):
+    return SimpleNamespace(request=TaskRequest(source_id='video',source_type=source_type,source_code='camera_001',source_name='入口',record_violations=True,settings={'incrementId':'increment_001_ppe'}),
+        id='task',metadata={'name':'video.mp4'},cycle_index=1,segment_index=1,model_versions={'increment_001_ppe':'2.1.0'})
+
+
+class ViolationTests(unittest.TestCase):
+    def test_chinese_timestamp_formats_and_invalid_date(self):
+        for text in ['2026年10月20日 星期日 08:48:21','2026-10-20 08:48:21','２０２６年１０月２０日　０８：４８：２１']:
+            self.assertEqual(parse_overlay_time(text).isoformat(),TIME)
+        for text in ['2026年2月30日 08:48:21','2026年10月20日 28:48:21','08:48:21','2026年10月20日']:
+            self.assertIsNone(parse_overlay_time(text))
+
+    def test_original_jpg_metadata_and_second_precision_collision_without_dedup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=ViolationStore(tmp,ocr()); frame=np.full((80,120,3),77,np.uint8)
+            first=store.save(task(),frame,[output()],1000,SAVED)[0]
+            second=store.save(task(),frame,[output()],6000,SAVED)[0]
+            self.assertNotEqual(first,second);self.assertEqual(store.query()['total'],2)
+            record,path=store.get(first);other,otherpath=store.get(second)
+            self.assertEqual(path.parent,Path(tmp)/'camera_001'/'2026-10-20'/'increment_001_ppe')
+            self.assertEqual(path.name,'08-48-21_[1-1-1].json')
+            self.assertEqual(otherpath.name,'08-48-21_[1-1-1]_2.json')
+            png=cv2.imdecode(np.fromfile(store.contained(record['image_path']),np.uint8),cv2.IMREAD_COLOR)
+            self.assertEqual(png.shape,frame.shape)
+            self.assertLessEqual(float(np.abs(png.astype(float)-frame.astype(float)).max()),3)
+            self.assertEqual(record['image_format'],'jpg');self.assertEqual(record['image_quality'],90)
+            self.assertEqual(store.contained(record['image_path']).suffix,'.jpg')
+            self.assertTrue(store.contained(record['image_path']).read_bytes().startswith(b'\xff\xd8'))
+            self.assertEqual(record['output']['annotations'][0]['coordinates'],[.1,.2,.3,.4])
+            self.assertEqual(record['categories'],['no_hardhat','no_safety_vest'])
+            self.assertEqual(record['timestamp']['source'],'ocr')
+            self.assertEqual(record['review']['status'],'pending')
+
+    def test_no_records_for_compliant_cached_or_fire_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reader=ocr();store=ViolationStore(tmp,reader)
+            records=store.save(task(),np.zeros((80,120,3),np.uint8),[output(0,0),output(sampled=False),output(increment='increment_002_fire_smoke')],0,SAVED)
+            self.assertEqual(records,[]);reader.read.assert_not_called();self.assertEqual(store.query()['total'],0)
+
+    def test_ocr_failure_does_not_invent_recording_date_for_video(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=ViolationStore(tmp,ocr(None));frame=np.zeros((80,120,3),np.uint8)
+            rid=store.save(task(),frame,[output()],30000,SAVED)[0]
+            record,path=store.get(rid)
+            self.assertEqual(record['date'],'unknown_date');self.assertEqual(path.name,'video-00-00-30_[1-1-1].json')
+            self.assertIsNone(record['timestamp']['value']);self.assertEqual(record['video_seconds'],30)
+            rid=store.save(task('camera'),frame,[output()],30000,SAVED)[0]
+            record,path=store.get(rid)
+            self.assertEqual(record['date'],'2026-10-22');self.assertEqual(record['timestamp']['source'],'system_fallback')
+
+    def test_review_persistence_revision_history_and_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=ViolationStore(tmp,ocr());rid=store.save(task(),np.zeros((80,120,3),np.uint8),[output()],0,SAVED)[0]
+            record,path=store.get(rid);before=store.contained(record['image_path']).read_bytes()
+            changed=store.review(rid,'false_positive','反光造成误判',0)
+            self.assertEqual(changed['review']['revision'],1)
+            with self.assertRaises(RuntimeError):store.review(rid,'confirmed','过期窗口',0)
+            with self.assertRaises(ValueError):store.review(rid,'invalid','',1)
+            fresh=ViolationStore(tmp,ocr());self.assertEqual(fresh.get(rid)[0]['review']['status'],'false_positive')
+            self.assertEqual(store.contained(record['image_path']).read_bytes(),before)
+            with store.connect() as db:db.execute('DELETE FROM records')
+            fresh.rebuild_index();self.assertEqual(fresh.query(status='false_positive')['total'],1)
+            self.assertEqual(fresh.query(status='pending')['total'],0)
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['review']['history'][0]['note'],'反光造成误判')
+
+    def test_query_filters_path_safety_and_failed_json_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=ViolationStore(tmp,ocr());frame=np.zeros((80,120,3),np.uint8)
+            rid=store.save(task(),frame,[output(0,1)],0,SAVED)[0]
+            self.assertEqual(store.query(source='camera_001',date='2026-10-20',increment='increment_001_ppe',category='no_safety_vest')['total'],1)
+            self.assertEqual(store.query(category='no_hardhat')['total'],0)
+            self.assertEqual(store.query(source="' OR 1=1 --")['total'],0)
+            with self.assertRaises(ValueError):store.contained('../outside')
+            with self.assertRaises(KeyError):store.get('../outside')
+            record,_=store.get(rid);png=store.contained(record['image_path']).read_bytes()
+            with patch.object(store,'atomic_json',side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):store.save(task(),frame,[output()],0,SAVED)
+            self.assertEqual(len(list(Path(tmp).rglob('*.jpg'))),1)
+            self.assertEqual(store.contained(record['image_path']).read_bytes(),png)
+
+    def test_review_api_images_metadata_filters_and_conflicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=ViolationStore(tmp,ocr());rid=store.save(task(),np.zeros((80,120,3),np.uint8),[output()],0,SAVED)[0]
+            with patch('api.violations.manager',SimpleNamespace(evidence=store)),TestClient(app) as client:
+                self.assertEqual(client.get('/api/v1/violations').json()['total'],1)
+                self.assertEqual(client.get('/api/v1/violations/options').json()['sources'][0]['source_code'],'camera_001')
+                self.assertEqual(client.get(f'/api/v1/violations/{rid}/image').headers['content-type'],'image/jpeg')
+                self.assertEqual(client.get(f'/api/v1/violations/{rid}/metadata').json()['id'],rid)
+                response=client.post(f'/api/v1/violations/{rid}/review',json={'status':'confirmed','note':'已核实','revision':0})
+                self.assertEqual(response.status_code,200)
+                self.assertEqual(client.post(f'/api/v1/violations/{rid}/review',json={'status':'confirmed','revision':0}).status_code,409)
+                self.assertEqual(client.get('/api/v1/violations',params={'page_size':101}).status_code,422)
+                self.assertEqual(client.get('/api/v1/violations/'+'f'*32).status_code,404)
+
+    def test_legacy_png_still_readable_and_new_jpg_does_not_overwrite_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=ViolationStore(tmp,ocr());frame=np.full((80,120,3),77,np.uint8)
+            rid=store.save(task(),frame,[output()],0,SAVED)[0]
+            record,path=store.get(rid)
+            legacy=store.contained(record['image_path']).with_suffix('.png')
+            cv2.imencode('.png',frame)[1].tofile(legacy)
+            record['image_path']=str(legacy.relative_to(store.root));record.pop('image_format');record.pop('image_quality')
+            store.atomic_json(path,record);store.rebuild_index()
+            original=legacy.read_bytes()
+            with patch('api.violations.manager',SimpleNamespace(evidence=store)),TestClient(app) as client:
+                response=client.get(f'/api/v1/violations/{rid}/image')
+                self.assertEqual(response.headers['content-type'],'image/png');self.assertEqual(response.content,original)
+            new_id=store.save(task(),frame,[output()],5000,SAVED)[0]
+            new_record,new_path=store.get(new_id)
+            self.assertEqual(new_path.name,'08-48-21_[1-1-1]_2.json')
+            self.assertTrue(new_record['image_path'].endswith('_2.jpg'))
+            self.assertEqual(legacy.read_bytes(),original)
+            self.assertEqual(store.get(rid)[0]['image_path'],record['image_path'])
+
+    def test_runtime_saves_only_actual_ppe_samples_and_surfaces_failures(self):
+        from test_snapshot_runtime import SnapshotRuntimeTests
+        with tempfile.TemporaryDirectory() as tmp:
+            manager,model=SnapshotRuntimeTests().manager(Path(tmp));manager.evidence.ocr=ocr()
+            # 摄像头来源无需为该调度测试上传文件。
+            request=TaskRequest(source_id='local-test',source_type='camera',source_code='runtime',record_violations=True,settings={'incrementId':'increment_001_ppe','snapshotInterval':5})
+            source=manager.create(request);frame=np.zeros((240,320,3),np.uint8)
+            a=manager.process_frame(source,frame,0);b=manager.process_frame(source,frame,40);c=manager.process_frame(source,frame,5000)
+            self.assertEqual([p['violation_records'] for p in [a,b,c]],[1,1,2])
+            self.assertEqual(manager.evidence.query()['total'],2)
+            with patch.object(manager.evidence,'save',side_effect=OSError('disk full')):
+                packet=manager.process_frame(source,frame,10000)
+                self.assertIn('disk full',packet['recording_error'])
+            manager.finish(source,'stopped')
+
+
+if __name__=='__main__':unittest.main()

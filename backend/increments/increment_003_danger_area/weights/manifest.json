@@ -1,0 +1,17 @@
+{
+  "source": "D:/Projects/AnTong-增量开发/3_DangerArea",
+  "version": "local-2026-11-02",
+  "license": "原目录未提供独立LICENSE；Ultralytics依赖许可需另行核对。",
+  "weights": [
+    {
+      "file": "yolo11m.pt",
+      "sha256": "d5ffc1a674953a08e11a8d21e022781b1b23a19b730afc309290bd9fb5305b95",
+      "size": 40684120
+    },
+    {
+      "file": "yolov8n.pt",
+      "sha256": "31e20dde3def09e2cf938c7be6fe23d9150bbbe503982af13345706515f2ef95",
+      "size": 6534387
+    }
+  ]
+}

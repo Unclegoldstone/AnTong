@@ -1,0 +1,17 @@
+fastapi==0.150.0
+uvicorn==0.54.0
+python-multipart==0.0.32
+wsproto==1.3.2
+httpx==0.28.1
+opencv-python==4.11.0.86
+
+# 萤石 HTTP-FLV / HEVC 实时取流
+av>=19,<20
+requests>=2.31,<3
+
+# 结果视频编码、音轨保留与中文标记
+imageio-ffmpeg==0.6.0
+Pillow>=12.3,<13
+
+# 本机中文监控时间OCR，模型随依赖包安装，推理无需联网
+rapidocr-onnxruntime==1.4.4

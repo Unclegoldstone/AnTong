@@ -1,0 +1,453 @@
+"""逐帧推理；WebSocket 确认形成背压，不积压图片、不跳过离线帧。"""
+import base64
+import json
+import math
+import numpy as np
+import threading
+import time
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import cv2
+from common.config import DATA, ROOT
+from runtime.configuration import ConfigurationStore
+from runtime.violation_store import ViolationStore
+from runtime.speakers import speakers
+from common.schemas import TaskRequest
+from runtime.services import default_registry
+from runtime.network_camera import NetworkCamera, camera_config
+
+
+class Task:
+    def __init__(self, request: TaskRequest, source: Path, metadata: dict):
+        self.id = uuid4().hex
+        self.request = request
+        self.source = source
+        self.metadata = metadata
+        self.lock = threading.RLock()
+        self.processing_lock = threading.RLock()
+        self.stop = threading.Event()
+        self.status = "running"
+        self.attached = False
+        self.force_snapshot = False
+        self.model_versions = {}
+        self.violation_records = 0
+        self.recording_error = None
+        self.speaker_status = None
+        self.speaker_service = None
+        self.cap = None
+        self.frames = 0
+        self.last = None
+        self.error = None
+        self.reason = None
+        self.alarm_records = []
+        self.alarm_ids = set()
+        self.alarm_counts = {"fire": 0, "smoke": 0}
+        self.sessions = {}
+        self.outputs = {}
+        self.cycle_index = 1
+        self.cycle_frames = 0
+        self.last_completed_cycle = None
+        self.segment_index = 1
+        self.segment_frames = 0
+        self.archived_segment_index = 0
+        self.segment_start_ms = request.start_position_ms
+        self.seek_count = 0
+        self.seek_seq = 0
+        self.next_media_frame = 0
+        self.media_frame_index = -1
+        self.media_timestamp_ms = request.start_position_ms
+        self.pending_frame = None
+        self.started = time.monotonic()
+
+    @property
+    def tracking_session(self):
+        # 兼容现有增量 1 测试；调度内部统一使用增量会话字典。
+        return self.sessions.get(self.request.settings.incrementId)
+
+    def speaker_snapshot(self):
+        if self.speaker_status and self.speaker_status.get('id') and self.speaker_service:
+            try:
+                return self.speaker_service.get(self.speaker_status['id'])
+            except KeyError:
+                pass
+        return self.speaker_status
+
+    def snapshot(self):
+        with self.lock:
+            return {"id": self.id, "status": self.status, "elapsed": round(time.monotonic() - self.started, 2),
+                    "violation_records":self.violation_records, "recording_error":self.recording_error,
+                    "speaker_status": self.speaker_snapshot(),
+                    "processed_frames": self.frames, "total_frames": self.metadata["frames"],
+                    "duration_s": self.metadata["duration_s"], "last_output": self.last, "outputs": list(self.outputs.values()),
+                    "cycle_index": self.cycle_index, "cycle_frames": self.cycle_frames,
+                    "last_completed_cycle": self.last_completed_cycle,
+                    "segment_index": self.segment_index, "segment_frames": self.segment_frames,
+                    "segment_start_ms": self.segment_start_ms, "seek_seq": self.seek_seq,
+                    "media_frame_index": self.media_frame_index, "media_timestamp_ms": self.media_timestamp_ms,
+                    "input_id": self.request.input_id, "loop": self.request.loop,
+                    "alarm_records": list(self.alarm_records), "alarm_counts": dict(self.alarm_counts),
+                    "algorithms": [s.model_dump(mode="json") for s in self.request.selected_algorithms()],
+                    "error": self.error, "reason": self.reason, "settings": self.request.settings.model_dump(mode="json")}
+
+
+class TaskManager:
+    def __init__(self, data_root=DATA, registry=None, evidence_root=None, ocr=None, speaker_service=None):
+        self.data = Path(data_root)
+        (self.data / "videos").mkdir(parents=True, exist_ok=True)
+        (self.data / "results").mkdir(parents=True, exist_ok=True)
+        self.tasks = {}
+        self.lock = threading.RLock()
+        self.registry = registry or default_registry()
+        self.speakers = speaker_service if speaker_service is not None else speakers
+        default_evidence = ROOT.parent / 'outputs' / 'bads' if self.data.resolve()==DATA.resolve() else self.data / 'bads'
+        self.configuration = ConfigurationStore(self.data)
+        saved_directory = self.configuration.read('settings.json', {'version': 1}).get('evidence_directory')
+        self.evidence = ViolationStore(evidence_root or saved_directory or default_evidence,ocr)
+
+    def model(self):
+        return self.registry.get("increment_001_ppe").model()
+
+    def video(self, source_id):
+        if len(source_id) != 32 or any(c not in "0123456789abcdef" for c in source_id):
+            raise KeyError("视频不存在")
+        folder = self.data / "videos" / source_id
+        meta = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+        return folder / meta["stored_name"], meta
+
+    def create(self, request):
+        for config in request.selected_algorithms():
+            self.registry.get(config.incrementId)
+            if config.incrementId == 'increment_003_danger_area' and not config.dangerArea.regions:
+                raise ValueError('请先为增量3绘制危险区')
+        if request.source_type == "camera":
+            if not request.source_id.startswith("local-"):
+                if request.stream_url is None:
+                    camera_config(self.data, request.source_id)
+            elif len(request.source_id) > 256:
+                raise ValueError("本机摄像头编号无效")
+            path, metadata = None, {"frames": 0, "duration_s": 0, "fps": request.settings.sampleFps}
+        else:
+            path, metadata = self.video(request.source_id)
+            if not path.is_file():
+                raise ValueError("视频文件不存在")
+        if request.source_type == "file":
+            self.validate_position(metadata, request.start_position_ms)
+        task = Task(request, path, metadata)
+        request.speaker.enabled = False  # 暂停播报，兼容旧客户端和已保存配置。
+        self.speakers.validate(request.speaker)
+        task.speaker_service = self.speakers
+        task.model_versions = {c.incrementId:self.registry.get(c.incrementId).descriptor.get("version") for c in request.selected_algorithms()}
+        with self.lock:
+            active = [t for t in self.tasks.values() if t.status == "running"]
+            if len(active) >= 4:
+                raise ValueError("本机最多允许 4 个同时运行的任务，请先停止其他任务")
+            self.tasks[task.id] = task
+        return task
+
+    def get(self, task_id):
+        with self.lock:
+            return self.tasks[task_id]
+
+    def finish(self, task, reason="eof", error=None):
+        task.stop.set()
+        with task.processing_lock, task.lock:
+            if task.status != "running":
+                return
+            self.archive_segment(task, reason)
+            task.stop.set()
+            task.status = "error" if error else "finished"
+            task.error = error
+            task.reason = reason
+            if reason != 'eof':
+                self.speakers.cancel_task(task.id)
+            if task.cap is not None:
+                task.cap.release()
+                task.cap = None
+            task.pending_frame = None
+        folder = self.data / "results" / task.id
+        folder.mkdir(exist_ok=True)
+        (folder / "summary.json").write_text(json.dumps(task.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @staticmethod
+    def validate_position(metadata, position_ms):
+        if isinstance(position_ms, bool) or not isinstance(position_ms, (int, float)) or not math.isfinite(position_ms) or position_ms < 0:
+            raise ValueError("视频定位时间无效")
+        if position_ms > metadata["duration_s"] * 1000 + 1:
+            raise ValueError("定位时间超出视频长度")
+
+    @staticmethod
+    def decoded_position(cap, expected, fps):
+        position = cap.get(cv2.CAP_PROP_POS_FRAMES)
+        index = max(0, round(position) - 1) if math.isfinite(position) and position >= 1 else expected
+        milliseconds = cap.get(cv2.CAP_PROP_POS_MSEC)
+        if not math.isfinite(milliseconds) or milliseconds < 0 or (index > 0 and milliseconds == 0):
+            milliseconds = index / fps * 1000
+        return index, milliseconds
+
+    def open_at(self, task, position_ms):
+        self.validate_position(task.metadata, position_ms)
+        target = min(int(position_ms * task.metadata["fps"] / 1000), task.metadata["frames"] - 1)
+        cap = cv2.VideoCapture(str(task.source))
+        try:
+            if not cap.isOpened():
+                raise ValueError("无法解码视频")
+            if target and not cap.set(cv2.CAP_PROP_POS_FRAMES, target):
+                raise ValueError("该视频不支持位置跳转")
+            ok, frame = cap.read()
+            if not ok:
+                raise ValueError("定位后的视频帧无法解码")
+            index, milliseconds = self.decoded_position(cap, target, task.metadata["fps"])
+            return cap, (frame, index, milliseconds)
+        except Exception:
+            cap.release()
+            raise
+
+    def archive_segment(self, task, reason):
+        self.registry.finish(task, reason)
+        # 停止可能丢弃正在编码的画面，已确认并落盘的告警仍须体现在最终累计中。
+        totals = {f"{kind}_alarm_events": value for kind, value in task.alarm_counts.items()}
+        for metric in task.outputs.get("increment_002_fire_smoke", {}).get("statistics", []):
+            if metric["key"] in totals:
+                metric["value"] = totals[metric["key"]]
+        if task.segment_frames and task.archived_segment_index != task.segment_index:
+            folder = self.data / "results" / task.id
+            folder.mkdir(exist_ok=True)
+            record = {"segment_index": task.segment_index, "cycle_index": task.cycle_index,
+                      "start_ms": task.segment_start_ms, "end_ms": task.media_timestamp_ms,
+                      "processed_frames": task.segment_frames, "reason": reason,
+                      "outputs": list(task.outputs.values())}
+            with (folder / "segments.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps(record, ensure_ascii=False) + "\n")
+            task.archived_segment_index = task.segment_index  # 重复 finish 不重复归档。
+
+    def seek(self, task, position_ms, seek_seq):
+        with task.processing_lock:
+            return self._seek(task, position_ms, seek_seq)
+
+    def _seek(self, task, position_ms, seek_seq):
+        if task.request.source_type != "file" or task.stop.is_set():
+            raise ValueError("当前任务不支持视频跳转")
+        if type(seek_seq) is not int or seek_seq <= task.seek_seq:
+            raise ValueError("视频跳转序号必须递增")
+        # 先用新解码器定位成功，避免定位失败破坏原解码器。
+        cap, pending = self.open_at(task, position_ms)
+        with task.lock:
+            self.archive_segment(task, "seek")
+            if task.cap is not None:
+                task.cap.release()
+            task.cap, task.pending_frame = cap, pending
+            task.segment_index += 1
+            task.segment_frames = 0
+            task.segment_start_ms = pending[2]
+            task.seek_count += 1
+            task.seek_seq = seek_seq
+            task.next_media_frame = pending[1] + 1
+            task.media_frame_index, task.media_timestamp_ms = pending[1], pending[2]
+            task.last, task.outputs = None, {}
+        return {"type": "seeked", "task_id": task.id, "seek_seq": seek_seq,
+                "alarm_records": list(task.alarm_records),
+                "segment_index": task.segment_index, "media_timestamp_ms": pending[2],
+                "media_frame_index": pending[1], "duration_s": task.metadata["duration_s"]}
+
+    @staticmethod
+    def snapshot_interval(task):
+        algorithms = task.request.selected_algorithms()
+        return algorithms[0].snapshotInterval if len(algorithms)==1 and algorithms[0].incrementId=='increment_001_ppe' else 0
+
+    def next_frame(self, task):
+        with task.processing_lock:
+            return self._next_frame(task)
+
+    def _next_frame(self, task):
+        if task.stop.is_set():
+            return None
+        if task.request.source_type == "camera":
+            if task.cap is None:
+                task.cap = NetworkCamera(task.request.stream_url.get_secret_value() if task.request.stream_url is not None else camera_config(self.data, task.request.source_id))
+            frame = task.cap.read(task.stop)
+            if frame is None:
+                return None
+            timestamp = (time.monotonic() - task.started) * 1000
+            return self.process_frame(task, frame, timestamp)
+        if task.cap is None:
+            task.cap, task.pending_frame = self.open_at(task, task.request.start_position_ms)
+            task.segment_start_ms = task.pending_frame[2]
+        if task.pending_frame is not None:
+            frame, index, media_ms = task.pending_frame
+            task.pending_frame = None
+            ok = True
+        else:
+            # 播放逐帧解码；模型采样间隔仅由服务调度层控制。
+            target = task.next_media_frame
+            if target >= task.metadata["frames"]:
+                task.next_media_frame = task.metadata["frames"]
+                ok,frame = False,None
+            else:
+                ok, frame = task.cap.read()
+            if ok:
+                index, media_ms = self.decoded_position(task.cap, target, task.metadata["fps"])
+        if not ok:
+            if task.next_media_frame < task.metadata["frames"] - 1:
+                raise ValueError(f"视频解码提前结束：位置 {task.next_media_frame}/{task.metadata['frames']}")
+            if not task.request.loop:
+                return None
+            self.archive_segment(task, "cycle_end")
+            task.last_completed_cycle = {"cycle_index": task.cycle_index, "frames": task.cycle_frames,
+                                         "outputs": list(task.outputs.values()), "contains_seeks": task.seek_count > 0}
+            folder = self.data / "results" / task.id
+            folder.mkdir(exist_ok=True)
+            with (folder / "cycles.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps(task.last_completed_cycle, ensure_ascii=False) + "\n")
+            task.cap.release()
+            task.cap, pending = self.open_at(task, 0)  # 跳转仅影响当前轮。
+            frame, index, media_ms = pending
+            task.cycle_index += 1
+            task.cycle_frames = 0
+            task.segment_index += 1
+            task.segment_frames = 0
+            task.segment_start_ms = media_ms
+            task.outputs = {}
+        task.next_media_frame = index + 1
+        timestamp = task.frames / task.metadata["fps"] * 1000
+        return self.process_frame(task, frame, timestamp, media_ms, index)
+
+    def camera_frame(self, task, message):
+        with task.processing_lock:
+            return self._camera_frame(task, message)
+
+    def _camera_frame(self, task, message):
+        if task.request.source_type != "camera":
+            raise ValueError("任务不是本机摄像头")
+        if message.get("type") != "camera_frame" or message.get("frame_id") != task.frames:
+            raise ValueError("摄像头帧编号不匹配")
+        timestamp = message.get("timestamp_ms")
+        if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp) or timestamp < 0:
+            raise ValueError("摄像头时间戳无效")
+        if task.last and timestamp <= task.last["timestamp_ms"]:
+            raise ValueError("摄像头时间戳必须递增")
+        encoded = message.get("image_base64")
+        if not isinstance(encoded, str) or len(encoded) > 2_800_000:
+            raise ValueError("摄像头图像过大或格式错误")
+        try:
+            data = base64.b64decode(encoded, validate=True)
+            frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        except (ValueError, cv2.error) as exc:
+            raise ValueError("摄像头图像解码失败") from exc
+        if frame is None or frame.shape[0] * frame.shape[1] > 1920 * 1080:
+            raise ValueError("摄像头图像无效或分辨率超过 1080p")
+        return self.process_frame(task, frame, timestamp)
+
+    def record_alarms(self, task, outputs, media_timestamp, occurred_at):
+        """每个类别/区域/片段只记录一次；JSONL保留全部确认历史。"""
+        records = []
+        with task.lock:
+            for output in outputs:
+                for alarm in output.alarms:
+                    alarm.id = f"{task.id}-s{task.segment_index}-{output.increment_id}-{alarm.event_id}-{alarm.kind}-{alarm.occurrence}"
+                    alarm.source_type = task.request.source_type
+                    alarm.cycle_index, alarm.segment_index = task.cycle_index, task.segment_index
+                    if task.request.source_type == "file":
+                        alarm.video_seconds = media_timestamp / 1000
+                    else:
+                        alarm.occurred_at = occurred_at
+                    if alarm.id not in task.alarm_ids:
+                        records.append(alarm.model_dump(mode="json"))
+            if records:
+                folder = self.data / "results" / task.id
+                folder.mkdir(exist_ok=True)
+                with (folder / "alarms.jsonl").open("a", encoding="utf-8") as log:
+                    for record in records:
+                        log.write(json.dumps(record, ensure_ascii=False) + "\n")
+                        task.alarm_ids.add(record["id"])
+                        task.alarm_records.append(record)
+                        task.alarm_counts[record["kind"]] = task.alarm_counts.get(record["kind"], 0) + 1
+            self.apply_alarm_totals(task, outputs)
+
+    @staticmethod
+    def apply_alarm_totals(task, outputs):
+        for output in outputs:
+            if output.increment_id == "increment_002_fire_smoke":
+                for metric in output.statistics:
+                    for kind in ("fire", "smoke"):
+                        if metric.key == f"{kind}_alarm_events":
+                            metric.value = task.alarm_counts[kind]
+
+    def analyze_frame(self, task, frame, timestamp, media_ms=None):
+        # 摄像头记录该帧开始分析时的实际日期时间，避免推理耗时平移告警时间。
+        occurred_at = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="milliseconds")
+        results = self.registry.analyze(task, frame, timestamp)
+        media_timestamp = timestamp if media_ms is None else media_ms
+        self.record_alarms(task, results, media_timestamp, occurred_at)
+        for output in results:
+            output.cycle_index = task.cycle_index
+            output.media_timestamp_ms = media_timestamp
+            output.segment_index = task.segment_index
+            if output.increment_id == "increment_001_ppe" and output.sampled:
+                output.sample_media_timestamp_ms = media_timestamp
+                output.sampled_at = occurred_at
+            if task.request.source_type == "file" and (task.seek_count or task.request.start_position_ms):
+                for metric in output.statistics:
+                    if metric.scope == "task_total" and metric.key not in ("fire_alarm_events", "smoke_alarm_events"):
+                        metric.scope = "segment_total"
+            elif task.request.loop:
+                for metric in output.statistics:
+                    if metric.scope == "task_total" and metric.key not in ("fire_alarm_events", "smoke_alarm_events"):
+                        metric.scope = "cycle_total"
+        if task.request.record_violations and not task.force_snapshot:
+            try:
+                saved = self.evidence.save(task,frame,results,media_timestamp,occurred_at)
+                task.violation_records += len(saved)
+                if saved:
+                    task.recording_error = None
+            except Exception as exc:
+                # 推理继续，但前端必须明确提示证据保存失败。
+                task.recording_error = f'违规证据保存失败：{exc}'
+        # 扬声器播报暂时移除，不提交音频任务。
+        return results
+
+    def process_frame(self, task, frame, timestamp, media_ms=None, media_index=None):
+        if task.stop.is_set():
+            return None
+        frame_id = task.frames
+        start = time.perf_counter()
+        results = self.analyze_frame(task, frame, timestamp, media_ms)
+        media_timestamp = timestamp if media_ms is None else media_ms
+        inference_ms = round((time.perf_counter() - start) * 1000, 2)
+        # 仅缩小显示帧，保留宽高比；标记使用归一化坐标，不受显示尺寸影响。
+        h, w = frame.shape[:2]
+        if w > 1280:
+            frame = cv2.resize(frame, (1280, round(h * 1280 / w)))
+        ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        if not ok:
+            raise ValueError("视频帧编码失败")
+        if task.stop.is_set():
+            return None
+        with task.lock:
+            task.frames += 1
+            task.cycle_frames += 1
+            task.segment_frames += 1
+            task.media_timestamp_ms = media_timestamp
+            if media_index is not None:
+                task.media_frame_index = media_index
+            task.outputs = {r.increment_id: r.model_dump(mode="json") for r in results}
+            task.last = task.outputs[task.request.settings.incrementId]
+            packet = {"type": "frame", "task_id": task.id, "frame_id": frame_id,
+                      "timestamp_ms": timestamp, "media_timestamp_ms": media_timestamp,
+                      "cycle_index": task.cycle_index, "cycle_frames": task.cycle_frames,
+                      "segment_index": task.segment_index, "seek_seq": task.seek_seq,
+                      "segment_frames": task.segment_frames, "segment_start_ms": task.segment_start_ms,
+                      "media_frame_index": task.media_frame_index,
+                      "width": frame.shape[1], "height": frame.shape[0],
+                      "processed_frames": task.frames, "total_frames": task.metadata["frames"],
+                      "duration_s": task.metadata["duration_s"], "source_fps": task.metadata["fps"],
+                      "violation_records":task.violation_records, "recording_error":task.recording_error,
+                      "speaker_status": task.speaker_snapshot(),
+                      "processing_ms": inference_ms, "updated_at": datetime.now(timezone.utc).isoformat(),
+                      "output": task.last, "outputs": list(task.outputs.values()), "image_mime": "image/jpeg",
+                      "image_base64": base64.b64encode(jpeg).decode("ascii")}
+        return packet
+
+
+manager = TaskManager()

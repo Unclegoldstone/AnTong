@@ -1,0 +1,4 @@
+# 沿用现有 AnTong 环境；PyTorch / CUDA 根据部署设备安装。
+ultralytics==8.4.183
+numpy>=1.26
+PyYAML>=6

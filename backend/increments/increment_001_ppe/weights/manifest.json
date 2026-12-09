@@ -1,0 +1,36 @@
+{
+  "increment_id": "increment_001_ppe",
+  "model": "YOLOv8n PPE",
+  "file": "best.pt",
+  "sha256": "4d07bbd92ca30d5c12dd67ccf52b2f54f533c9ccfef534284124682ef9f56129",
+  "bytes": 6251955,
+  "upstream": "https://github.com/snehilsanyal/Construction-Site-Safety-PPE-Detection",
+  "upstream_commit": "19b73225e5c9b653d4101d4723e591f3e6cae615",
+  "source_path": "models/best.pt",
+  "license_note": "上游目录未提供独立 LICENSE，未额外授予商用权利",
+  "tested_environment": {
+    "opencv": "4.11.0",
+    "python": "3.12.15",
+    "ultralytics": "8.4.183",
+    "torch": "2.14.1+cu126"
+  },
+  "version": "1.1.0",
+  "pipeline": "YOLO11s person + YOLOv8 PPE crops; independent single-frame helmet and safety-vest decisions",
+  "weights": [
+    {
+      "file": "best.pt",
+      "model": "YOLOv8n PPE",
+      "source_path": "models/best.pt",
+      "bytes": 6251955,
+      "sha256": "4d07bbd92ca30d5c12dd67ccf52b2f54f533c9ccfef534284124682ef9f56129"
+    },
+    {
+      "file": "yolo11s.pt",
+      "model": "YOLO11s COCO person",
+      "source_path": "yolo11s.pt",
+      "bytes": 19313732,
+      "sha256": "85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5"
+    }
+  ],
+  "integration_version": "2.1.0"
+}

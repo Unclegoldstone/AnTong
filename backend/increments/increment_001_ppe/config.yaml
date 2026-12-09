@@ -1,0 +1,11 @@
+# 每个模型只加载一份；单帧检测无跟踪器、跨帧确认或违规去重。
+person_weights: weights/yolo11s.pt
+ppe_weights: weights/best.pt
+device: auto
+person_image_size: 960
+ppe_image_size: 640
+person_confidence: 0.10
+padding: 0.10
+batch_size: 8
+min_person_height: 64
+conflict_margin: 0.10

@@ -1,0 +1,2 @@
+{"weights":"weights/yolov8n.pt","confidence":0.2,"alarm":{"confirm":0.5,"recover":1.0,"lost":1.0,"cooldown":3.0},"sound":true,"save_video":false}
+

@@ -1,0 +1,15 @@
+{
+  "upstream": "https://github.com/luminous0219/fire-and-smoke-detection-yolov8",
+  "git_revision": "c30923f568d915a53fcf85989be9fe5d4e030518",
+  "note": "User supplied local weights; dataset licensing not independently verified",
+  "source_directory": "D:\\Projects\\AnTong-增量开发\\2_Fire_Smoke_dector\\fire-and-smoke-detection-yolov8",
+  "file": "best.pt",
+  "sha256": "ac0a10257b2bc1f20c9d957f8adeeb61dd6140322fc19d0b4a116cb491776d16",
+  "repository_license": "AGPL-3.0",
+  "integration_version": "1.2.0",
+  "source_code_sha256": {
+    "detect_video.py": "f4602330be744e07a9177f8740f41bb3afaead3a920b3e91b8a0543f1ce8c3e4",
+    "temporal_alarm.py": "c99bdea78fe24914893f707830d68bd5100bf19dfee25105f0da50cfbbeaf6a3",
+    "test_temporal_alarm.py": "15c3fad3bf90f93ab1f881ae783dd0caf826a51a31163485d43d537cf5b41079"
+  }
+}
