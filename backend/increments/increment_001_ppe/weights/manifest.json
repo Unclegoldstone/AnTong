@@ -15,7 +15,7 @@
     "torch": "2.14.1+cu126"
   },
   "version": "1.1.0",
-  "pipeline": "YOLO11s person + YOLOv8 PPE crops; independent single-frame helmet and safety-vest decisions",
+  "pipeline": "YOLO11s person + YOLOv8 PPE crops; flag a person only when neither Hardhat nor Safety Vest is detected; emit only flagged person boxes and improper_attire count",
   "weights": [
     {
       "file": "best.pt",
@@ -32,5 +32,5 @@
       "sha256": "85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5"
     }
   ],
-  "integration_version": "2.1.0"
+  "integration_version": "3.0.0"
 }

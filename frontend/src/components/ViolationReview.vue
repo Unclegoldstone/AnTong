@@ -16,7 +16,7 @@ const reviewStatus=ref('pending'),note=ref('')
 const display=ref<DisplaySettings>(normalizeDisplaySettings(props.display))
 const annotationClasses=computed(()=>selected.value?.output.annotations.map(a=>a.class_name) || [])
 const labels:Record<string,string>={pending:'待审阅',confirmed:'确认违规',false_positive:'误报'}
-const categories:Record<string,string>={no_hardhat:'未戴安全帽',no_safety_vest:'未穿安全服',intrusion:'危险区入侵'}
+const categories:Record<string,string>={improper_attire:'不规范着装',intrusion:'危险区入侵',no_hardhat:'未戴安全帽（历史记录）',no_safety_vest:'未穿安全服（历史记录）'}
 const pages=computed(()=>Math.max(1,Math.ceil(total.value/30)))
 const snapshot=computed<IncrementSnapshot|undefined>(()=>selected.value?{
   image:api.violationImage(props.baseUrl,selected.value.id),width:selected.value.width,height:selected.value.height,
@@ -64,7 +64,7 @@ defineExpose({open})
     <form class="review-filters" @submit.prevent="load(true)">
       <label>输入源<select v-model="source" aria-label="审阅输入源"><option value="">全部输入源</option><option v-for="s in options.sources" :key="s.source_code" :value="s.source_code">{{s.source_code}} · {{s.source_name}}</option></select></label>
       <label>日期<select v-model="date" aria-label="审阅日期"><option value="">全部日期</option><option v-for="d in options.dates" :key="d" :value="d">{{d==='unknown_date'?'日期未识别':d}}</option></select></label>
-      <label>增量<select v-model="increment" aria-label="审阅增量"><option value="">全部增量</option><option value="increment_001_ppe">增量1 · 安全着装</option><option value="increment_003_danger_area">增量3 · 危险区入侵</option></select></label>
+      <label>增量<select v-model="increment" aria-label="审阅增量"><option value="">全部增量</option><option value="increment_001_ppe">增量1 · 不规范着装</option><option value="increment_003_danger_area">增量3 · 危险区入侵</option></select></label>
       <label>违规类别<select v-model="category" aria-label="审阅违规类别"><option value="">全部类别</option><option v-for="(name,key) in categories" :key="key" :value="key">{{name}}</option></select></label>
       <label>审阅状态<select v-model="status" aria-label="审阅状态筛选"><option value="">全部状态</option><option v-for="(name,key) in labels" :key="key" :value="key">{{name}}</option></select></label>
       <button type="submit" class="primary-button" :disabled="busy">筛选</button><button type="button" class="secondary-button" :disabled="busy" @click="refresh"><RefreshCw :size="14" />重新加载</button>

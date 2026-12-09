@@ -1,4 +1,4 @@
-"""单帧人数、安全帽与安全服检测；共享两份模型，不保留人员身份或穿戴历史。"""
+"""单帧不规范着装检测：安全帽与安全服正类均未检出的人员才输出违规人物框。"""
 from copy import deepcopy
 from pathlib import Path
 from threading import Lock, RLock
@@ -58,36 +58,28 @@ class SnapshotSession:
 
 
 def build_output(*,people,scores,evidence,width,height,task_id,camera_id,frame_id,timestamp_ms,min_height,margin):
-    counts={slot:{True:0,False:0,None:0} for slot in ('helmet','vest')}; annotations=[]
+    """Only people without either positive PPE detection are improper.
+
+    Positive evidence has already passed the confidence threshold and unique
+    ownership matching in infer(). Negative/ambiguous PPE detections never
+    override a positive helmet or vest. min_height/margin stay in the signature
+    for existing callers; min_height only gates the crop inference upstream.
+    """
+    annotations=[]
     normalize=lambda box: tuple(max(0.,min(1.,v/(width if i%2==0 else height))) for i,v in enumerate(box))
     for i,(box,score) in enumerate(zip(people,scores)):
-        usable=box[3]-box[1]>=min_height
-        # 两种装备分别判定；安全帽缺失不能影响安全服，反之亦然。
-        decisions={
-            'helmet':decide(evidence[i]['helmet'],margin,usable and box[1]>2),
-            'vest':decide(evidence[i]['vest'],margin,usable and box[3]<height-2),
-        }
-        states={slot:decision[0] for slot,decision in decisions.items()}
-        for slot,state in states.items(): counts[slot][state]+=1
-        helmet={True:'已戴帽',False:'未戴帽',None:'安全帽未知'}[states['helmet']]
-        vest={True:'已穿安全服',False:'未穿安全服',None:'安全服未知'}[states['vest']]
-        annotations.append(Annotation(id=f'f{frame_id}-person-{i}',coordinates=normalize(box),
-            label=f'人员 · {helmet} · {vest}',class_name='Person',confidence=score,
-            level='warning' if False in states.values() else 'info',attributes=states))
-        for slot,(state,detection) in decisions.items():
-            if detection:
-                confidence,coords,name=detection
-                annotations.append(Annotation(id=f'f{frame_id}-{slot}-{i}',coordinates=normalize(coords),
-                    label=PPE[name][2],class_name=name,confidence=confidence,level='normal' if state else 'warning'))
-    metrics=[Metric(key='person',name='当前人数',value=len(people),unit='人'),
-             Metric(key='no_hardhat',name='未戴安全帽人数',value=counts['helmet'][False],unit='人'),
-             Metric(key='no_safety_vest',name='未穿安全服人数',value=counts['vest'][False],unit='人'),
-             Metric(key='hardhat',name='已戴安全帽',value=counts['helmet'][True],unit='人',display=False),
-             Metric(key='helmet_unknown',name='安全帽无法确定',value=counts['helmet'][None],unit='人',display=False),
-             Metric(key='safety_vest',name='已穿安全服',value=counts['vest'][True],unit='人',display=False),
-             Metric(key='vest_unknown',name='安全服无法确定',value=counts['vest'][None],unit='人',display=False)]
+        helmet_detected=bool(evidence[i].get('helmet',{}).get(True))
+        vest_detected=bool(evidence[i].get('vest',{}).get(True))
+        if helmet_detected or vest_detected:
+            continue
+        annotations.append(Annotation(id=f'f{frame_id}-improper-{i}',coordinates=normalize(box),
+            label='不规范着装',class_name='improper_attire',confidence=score,
+            level='warning',attributes={'helmet':False,'vest':False}))
     return IncrementOutput(task_id=task_id,camera_id=camera_id,increment_id=INCREMENT_ID,frame_id=frame_id,
-        timestamp_ms=timestamp_ms,sample_timestamp_ms=timestamp_ms,statistics=metrics,annotations=annotations)
+        timestamp_ms=timestamp_ms,sample_timestamp_ms=timestamp_ms,
+        statistics=[Metric(key='improper_attire',name='不规范着装人数',value=len(annotations),unit='人')],
+        annotations=annotations)
+
 
 
 

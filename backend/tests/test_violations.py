@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 from fastapi.testclient import TestClient
-from common.schemas import Annotation, IncrementOutput, Metric, TaskRequest
+from common.schemas import AlarmRecord, Annotation, IncrementOutput, Metric, TaskRequest
 from common.time_ocr import parse_overlay_time
 from runtime.violation_store import ViolationStore
 from runtime.manager import TaskManager
@@ -23,15 +23,15 @@ def ocr(value=TIME):
     return model
 
 
-def output(helmet=1,vest=1,sampled=True,increment='increment_001_ppe'):
+def output(improper=1,sampled=True,increment='increment_001_ppe'):
     return IncrementOutput(task_id='task',camera_id='camera',increment_id=increment,frame_id=0,timestamp_ms=0,sampled=sampled,
-        statistics=[Metric(key='person',name='当前人数',value=1),Metric(key='no_hardhat',name='未戴安全帽人数',value=helmet),Metric(key='no_safety_vest',name='未穿安全服人数',value=vest)],
-        annotations=[Annotation(id='a',coordinates=(.1,.2,.3,.4),label='测试',class_name='Person',confidence=.9,level='warning')])
+        statistics=[Metric(key='improper_attire',name='不规范着装人数',value=improper,unit='人')],
+        annotations=[Annotation(id='a',coordinates=(.1,.2,.3,.4),label='不规范着装',class_name='improper_attire',confidence=.9,level='warning')] if improper else [])
 
 
 def task(source_type='file'):
     return SimpleNamespace(request=TaskRequest(source_id='video',source_type=source_type,source_code='camera_001',source_name='入口',record_violations=True,settings={'incrementId':'increment_001_ppe'}),
-        id='task',metadata={'name':'video.mp4'},cycle_index=1,segment_index=1,model_versions={'increment_001_ppe':'2.1.0'})
+        id='task',metadata={'name':'video.mp4'},cycle_index=1,segment_index=1,model_versions={'increment_001_ppe':'3.0.0'})
 
 
 class ViolationTests(unittest.TestCase):
@@ -49,8 +49,8 @@ class ViolationTests(unittest.TestCase):
             self.assertNotEqual(first,second);self.assertEqual(store.query()['total'],2)
             record,path=store.get(first);other,otherpath=store.get(second)
             self.assertEqual(path.parent,Path(tmp)/'camera_001'/'2026-10-20'/'increment_001_ppe')
-            self.assertEqual(path.name,'08-48-21_[1-1-1].json')
-            self.assertEqual(otherpath.name,'08-48-21_[1-1-1]_2.json')
+            self.assertEqual(path.name,'08-48-21_[1].json')
+            self.assertEqual(otherpath.name,'08-48-21_[1]_2.json')
             png=cv2.imdecode(np.fromfile(store.contained(record['image_path']),np.uint8),cv2.IMREAD_COLOR)
             self.assertEqual(png.shape,frame.shape)
             self.assertLessEqual(float(np.abs(png.astype(float)-frame.astype(float)).max()),3)
@@ -58,22 +58,85 @@ class ViolationTests(unittest.TestCase):
             self.assertEqual(store.contained(record['image_path']).suffix,'.jpg')
             self.assertTrue(store.contained(record['image_path']).read_bytes().startswith(b'\xff\xd8'))
             self.assertEqual(record['output']['annotations'][0]['coordinates'],[.1,.2,.3,.4])
-            self.assertEqual(record['categories'],['no_hardhat','no_safety_vest'])
+            self.assertEqual(record['categories'],['improper_attire'])
+            self.assertEqual([(m['key'],m['value']) for m in record['output']['statistics']],[('improper_attire',1)])
+            self.assertEqual([a['class_name'] for a in record['output']['annotations']],['improper_attire'])
             self.assertEqual(record['timestamp']['source'],'ocr')
             self.assertEqual(record['review']['status'],'pending')
 
     def test_no_records_for_compliant_cached_or_fire_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             reader=ocr();store=ViolationStore(tmp,reader)
-            records=store.save(task(),np.zeros((80,120,3),np.uint8),[output(0,0),output(sampled=False),output(increment='increment_002_fire_smoke')],0,SAVED)
+            records=store.save(task(),np.zeros((80,120,3),np.uint8),[output(0),output(sampled=False),output(increment='increment_002_fire_smoke')],0,SAVED)
             self.assertEqual(records,[]);reader.read.assert_not_called();self.assertEqual(store.query()['total'],0)
+
+    def test_legacy_single_item_metrics_do_not_trigger_new_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reader=ocr();store=ViolationStore(tmp,reader)
+            legacy=output().model_copy(update={'statistics':[
+                Metric(key='person',name='当前人数',value=1),
+                Metric(key='no_hardhat',name='未戴安全帽人数',value=1),
+                Metric(key='no_safety_vest',name='未穿安全服人数',value=1),
+            ]})
+            self.assertEqual(store.save(task(),np.zeros((80,120,3),np.uint8),[legacy],0,SAVED),[])
+            reader.read.assert_not_called()
+
+    def test_new_evidence_contains_only_improper_people_without_mutating_live_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=ViolationStore(tmp,ocr());frame=np.zeros((80,120,3),np.uint8)
+            mixed=output()
+            mixed.statistics.append(Metric(key='person',name='调试人数',value=2,display=False))
+            mixed.annotations.append(Annotation(id='normal',coordinates=(.5,.2,.7,.8),label='人员',class_name='Person',confidence=.9,level='normal'))
+            mixed.annotations.append(Annotation(id='helmet',coordinates=(.5,.2,.6,.3),label='已戴安全帽',class_name='Hardhat',confidence=.9,level='normal'))
+            rid=store.save(task(),frame,[mixed],0,SAVED)[0]
+            record,_=store.get(rid)
+            self.assertEqual(len(record['output']['statistics']),1)
+            self.assertEqual(record['output']['statistics'][0]['key'],'improper_attire')
+            self.assertEqual([a['id'] for a in record['output']['annotations']],['a'])
+            self.assertEqual(len(mixed.statistics),2)
+            self.assertEqual(len(mixed.annotations),3)
+
+    def test_historical_ppe_records_keep_original_categories_counts_and_boxes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=ViolationStore(tmp,ocr());frame=np.zeros((80,120,3),np.uint8)
+            rid=store.save(task(),frame,[output()],0,SAVED)[0]
+            legacy,path=store.get(rid)
+            legacy['categories']=['no_hardhat']
+            legacy['tag']='1-1-0'
+            legacy['model_version']='2.1.0'
+            legacy['output']['statistics']=[Metric(key='person',name='当前人数',value=1).model_dump(),Metric(key='no_hardhat',name='未戴安全帽人数',value=1).model_dump()]
+            legacy['output']['annotations'][0]['class_name']='Person'
+            store.atomic_json(path,legacy)
+            original=path.read_bytes()
+            with store.connect() as db:db.execute('DELETE FROM records')
+            fresh=ViolationStore(tmp,ocr())
+            self.assertEqual(fresh.query(category='no_hardhat')['total'],1)
+            self.assertEqual(fresh.query(category='improper_attire')['total'],0)
+            self.assertEqual(fresh.get(rid)[0],legacy)
+            self.assertEqual(path.read_bytes(),original)
+
+    def test_danger_area_recording_keeps_its_counts_boxes_and_category(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=ViolationStore(tmp,ocr());frame=np.zeros((80,120,3),np.uint8)
+            source=task()
+            source.request=TaskRequest(source_id='video',source_code='camera_001',settings={'incrementId':'increment_003_danger_area'})
+            intrusion=IncrementOutput(task_id='task',camera_id='camera',increment_id='increment_003_danger_area',frame_id=0,timestamp_ms=0,
+                statistics=[Metric(key='person',name='当前人数',value=2),Metric(key='intrusion_person',name='入侵人数',value=1)],
+                annotations=[Annotation(id='intruder',coordinates=(.1,.2,.3,.4),label='入侵',class_name='intrusion_person',confidence=.9,level='warning')],
+                alarms=[AlarmRecord(id='alarm',kind='intrusion',event_id=1,timestamp_ms=0,first_detected_ms=0)])
+            rid=store.save(source,frame,[intrusion],0,SAVED)[0]
+            record,path=store.get(rid)
+            self.assertEqual(record['categories'],['intrusion'])
+            self.assertEqual(record['tag'],'2-1')
+            self.assertEqual(path.name,'08-48-21_[2-1].json')
+            self.assertEqual(record['output'],intrusion.model_dump(mode='json'))
 
     def test_ocr_failure_does_not_invent_recording_date_for_video(self):
         with tempfile.TemporaryDirectory() as tmp:
             store=ViolationStore(tmp,ocr(None));frame=np.zeros((80,120,3),np.uint8)
             rid=store.save(task(),frame,[output()],30000,SAVED)[0]
             record,path=store.get(rid)
-            self.assertEqual(record['date'],'unknown_date');self.assertEqual(path.name,'video-00-00-30_[1-1-1].json')
+            self.assertEqual(record['date'],'unknown_date');self.assertEqual(path.name,'video-00-00-30_[1].json')
             self.assertIsNone(record['timestamp']['value']);self.assertEqual(record['video_seconds'],30)
             rid=store.save(task('camera'),frame,[output()],30000,SAVED)[0]
             record,path=store.get(rid)
@@ -97,8 +160,8 @@ class ViolationTests(unittest.TestCase):
     def test_query_filters_path_safety_and_failed_json_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             store=ViolationStore(tmp,ocr());frame=np.zeros((80,120,3),np.uint8)
-            rid=store.save(task(),frame,[output(0,1)],0,SAVED)[0]
-            self.assertEqual(store.query(source='camera_001',date='2026-10-20',increment='increment_001_ppe',category='no_safety_vest')['total'],1)
+            rid=store.save(task(),frame,[output(1)],0,SAVED)[0]
+            self.assertEqual(store.query(source='camera_001',date='2026-10-20',increment='increment_001_ppe',category='improper_attire')['total'],1)
             self.assertEqual(store.query(category='no_hardhat')['total'],0)
             self.assertEqual(store.query(source="' OR 1=1 --")['total'],0)
             with self.assertRaises(ValueError):store.contained('../outside')
@@ -138,7 +201,7 @@ class ViolationTests(unittest.TestCase):
                 self.assertEqual(response.headers['content-type'],'image/png');self.assertEqual(response.content,original)
             new_id=store.save(task(),frame,[output()],5000,SAVED)[0]
             new_record,new_path=store.get(new_id)
-            self.assertEqual(new_path.name,'08-48-21_[1-1-1]_2.json')
+            self.assertEqual(new_path.name,'08-48-21_[1]_2.json')
             self.assertTrue(new_record['image_path'].endswith('_2.jpg'))
             self.assertEqual(legacy.read_bytes(),original)
             self.assertEqual(store.get(rid)[0]['image_path'],record['image_path'])
@@ -147,6 +210,7 @@ class ViolationTests(unittest.TestCase):
         from test_snapshot_runtime import SnapshotRuntimeTests
         with tempfile.TemporaryDirectory() as tmp:
             manager,model=SnapshotRuntimeTests().manager(Path(tmp));manager.evidence.ocr=ocr()
+            model._model.ppe_rows=[]  # 两种装备均未检出，实际采样才触发新策略留档。
             # 摄像头来源无需为该调度测试上传文件。
             request=TaskRequest(source_id='local-test',source_type='camera',source_code='runtime',record_violations=True,settings={'incrementId':'increment_001_ppe','snapshotInterval':5})
             source=manager.create(request);frame=np.zeros((240,320,3),np.uint8)

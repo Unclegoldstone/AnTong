@@ -16,7 +16,7 @@ class FakePPE:
             task_id=task_id, camera_id=camera_id, increment_id='increment_001_ppe',
             frame_id=frame_id, timestamp_ms=timestamp_ms, annotations=[],
             statistics=[Metric(key=key, name=key, value=0)
-                        for key in ('person', 'no_hardhat', 'no_safety_vest')],
+                        for key in ('improper_attire',)],
         )
 
     def finish_session(self, session, timestamp, reason):

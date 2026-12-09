@@ -30,7 +30,7 @@ def triggers(output):
         return ['intrusion'] if any(a.kind == 'intrusion' for a in output.alarms) else []
     values = {m.key: m.value for m in output.statistics}
     if output.increment_id == 'increment_001_ppe':
-        return [key for key in ('no_hardhat', 'no_safety_vest') if values.get(key, 0) > 0]
+        return ['improper_attire'] if values.get('improper_attire', 0) > 0 else []
     return []
 
 
@@ -114,8 +114,15 @@ class ViolationStore:
         records = []
         with self.lock, self.connect() as db:
             for output, kinds in candidates:
+                # Keep only the current PPE policy's count and non-compliant
+                # person boxes in new evidence. Old records remain unchanged.
+                if output.increment_id == 'increment_001_ppe':
+                    output = output.model_copy(update={
+                        'statistics': [metric for metric in output.statistics if metric.key == 'improper_attire'],
+                        'annotations': [box for box in output.annotations if box.class_name == 'improper_attire'],
+                    })
                 values = {m.key:m.value for m in output.statistics}
-                keys = ('person','intrusion_person') if output.increment_id == 'increment_003_danger_area' else ('person','no_hardhat','no_safety_vest')
+                keys = ('person','intrusion_person') if output.increment_id == 'increment_003_danger_area' else ('improper_attire',)
                 tag = '-'.join(str(values.get(key,0)) for key in keys)
                 folder = self.contained(f'{source_code}/{date}/{safe_code(output.increment_id)}')
                 folder.mkdir(parents=True, exist_ok=True)

@@ -1,17 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { DisplaySettings } from '../types'
-import { annotationClasses, normalizeDisplaySettings } from '../lib'
+import { annotationOptions, normalizeDisplaySettings } from '../lib'
 const props = defineProps<{ modelValue: DisplaySettings; incrementIds?: string[]; classNames?: string[]; sceneOptions?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [value: DisplaySettings] }>()
 const settings = computed(() => normalizeDisplaySettings(props.modelValue))
-const classes = computed(() => {
-  if (props.classNames) return [...new Set(props.classNames)].map(key => ({key, name: annotationClasses.find(c => c.key === key)?.name || key}))
-  return annotationClasses.filter(item => {
-    const id = ['fire','smoke'].includes(item.key) ? 'increment_002_fire_smoke' : ['danger_zone','danger_person','intrusion_person'].includes(item.key) ? 'increment_003_danger_area' : 'increment_001_ppe'
-    return !props.incrementIds || props.incrementIds.includes(id)
-  })
-})
+const classes = computed(() => annotationOptions(props.incrementIds, props.classNames))
+
 const switches = [
   {key:'labels', name:'文字标签'}, {key:'boxes', name:'检测框 / 区域边界'},
   {key:'confidence', name:'置信度'}, {key:'ids', name:'人员 / 目标 ID'}, {key:'fills', name:'危险区填充'},

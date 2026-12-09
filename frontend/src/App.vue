@@ -609,7 +609,7 @@ function onMediaError() {
               <label class="algorithm-field" for="person-confidence">人员检测阈值<input id="person-confidence" v-model.number="current.draft.personConfidence" type="number" min="0.01" max="0.99" step="0.01" :disabled="locked" /></label>
               <label class="algorithm-field" for="snapshot-interval">快照统计间隔（秒）<input id="snapshot-interval" v-model.number="current.draft.snapshotInterval" type="number" min="0" max="3600" step="0.5" :disabled="locked" /><small>默认5秒；0表示逐帧独立检测。间隔不影响连续播放。</small></label>
               <button class="text-button" :disabled="locked" @click="w.resetAlgorithmSettings">恢复算法默认值</button>
-              <p class="algorithm-note">统计当前人数、明确未戴安全帽人数和未穿安全服人数；安全帽与安全服分别判断，无跟踪ID、时间确认或违规去重。证据不足为无法确定。画面连续播放，统计按间隔更新；同时启用其他增量时，非采样帧不叠加旧人员框。连续视频导出仍逐帧独立检测。</p>
+              <p class="algorithm-note">仅统计不规范着装人数：同一人员的安全帽和安全服两项都未检出才计入；任意一项检出即不计入。仅显示不规范着装人员的全身框，不显示装备框及其他人员框。每次采样独立判断，无跨帧跟踪或人员去重。画面连续播放，统计按间隔更新；同时启用其他增量时，非采样帧不叠加旧人员框。连续视频导出仍逐帧独立检测。</p>
             </div>
             <div v-if="current.draft.incrementId === 'increment_003_danger_area' && current.draft.dangerArea" class="algorithm-settings">
               <h4>其他参数</h4>

@@ -61,7 +61,7 @@ class ApiTests(unittest.TestCase):
                         self.assertIn("statistics", packet["output"])
                         self.assertIn("annotations", packet["output"])
                         stats = packet["output"]["statistics"]
-                        self.assertEqual({m["key"] for m in stats if m["display"]}, {"person", "no_hardhat", "no_safety_vest"})
+                        self.assertEqual({m["key"] for m in stats if m["display"]}, {"improper_attire"})
                         self.assertFalse(any(m["scope"] == "task_total" for m in stats))
                         socket.send_json({"type": "ack", "frame_id": packet["frame_id"]})
                 self.assertTrue(seen)
@@ -72,8 +72,7 @@ class ApiTests(unittest.TestCase):
                 self.assertEqual(manager.model().load_count, 1)
                 self.assertIsNone(manager.get(task_id).tracking_session)
                 summary = {m["key"]: m["value"] for m in snapshot["last_output"]["statistics"]}
-                self.assertEqual(summary["person"], 0)
-                self.assertEqual(summary["no_hardhat"], 0)
+                self.assertEqual(summary, {"improper_attire": 0})
 
     def test_stop_before_stream(self):
         from runtime.manager import Task

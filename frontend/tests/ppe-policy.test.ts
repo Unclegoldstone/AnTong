@@ -1,0 +1,36 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { primaryCount, annotationOptions, normalizeDisplaySettings, annotationVisible } from '../src/lib.ts'
+import { restoreServerTask } from '../src/backgroundTasks.ts'
+import type { ServerTask } from '../src/backgroundTasks.ts'
+import type { Source, TaskState } from '../src/types.ts'
+import { emptyStats, normalizeSettings } from '../src/lib.ts'
+
+test('增量1主要计数只使用不规范着装人数，不把旧单项指标相加',()=>{
+  const metrics=[{key:'improper_attire',name:'不规范着装人数',value:2,unit:'人',scope:'current_frame' as const},
+    {key:'no_hardhat',name:'历史单项',value:9,unit:'人',scope:'current_frame' as const}]
+  assert.equal(primaryCount(metrics,'increment_001_ppe'),2)
+  assert.equal(primaryCount(metrics.slice(1),'increment_001_ppe'),0)
+})
+
+test('实时增量1标记选项仅有不规范人物，历史记录仍可按原类别审阅',()=>{
+  assert.deepEqual(annotationOptions(['increment_001_ppe']),[{key:'improper_attire',name:'不规范着装人员'}])
+  assert.deepEqual(annotationOptions(undefined,['Person','Hardhat','Person']).map(item=>item.key),['Person','Hardhat'])
+  const old=normalizeDisplaySettings({lineWidth:2,labels:true,boxes:true,classes:{Person:{labels:false,boxes:false}}})
+  assert.equal(annotationVisible(old,'improper_attire','boxes'),true)
+  assert.equal(annotationVisible(old,'improper_attire','labels'),true)
+})
+
+test('后台任务恢复使用新的不规范着装计数',()=>{
+  const settings=normalizeSettings({incrementId:'increment_001_ppe',threshold:.25,sampleFps:10,duration:0})
+  const task:TaskState={draft:settings,settings,status:'idle',elapsed:0,stats:emptyStats(),detections:[],logs:[],history:[]}
+  const source:Source={id:'input1',name:'摄像头',kind:'camera',location:'现场',online:true}
+  const output={increment_id:'increment_001_ppe',task_id:'task1',camera_id:'input1',frame_id:0,timestamp_ms:0,status:'success' as const,
+    statistics:[{key:'improper_attire',name:'不规范着装人数',value:3,unit:'人',scope:'current_frame' as const}],annotations:[]}
+  const snapshot={id:'task1',input_id:source.id,source_type:'camera',source_id:'network',background:true,paused:false,status:'running',
+    settings,algorithms:[settings],outputs:[output],last_output:output,processed_frames:10,total_frames:0,duration_s:0,elapsed:1,
+    seek_seq:0,media_timestamp_ms:1000,media_frame_index:0,segment_index:1,segment_frames:10,segment_start_ms:0,cycle_index:1,cycle_frames:10,loop:false} as ServerTask
+  restoreServerTask(task,source,snapshot)
+  assert.equal(task.stats.current,3)
+  assert.equal(task.output?.statistics.length,1)
+})

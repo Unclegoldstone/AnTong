@@ -1,106 +1,147 @@
 import unittest
+from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
+
 import numpy as np
-from increments.increment_001_ppe.inference import PPEDetector, decide, owner_of
+
+from increments.increment_001_ppe.inference import PPEDetector, build_output, owner_of
 
 
 class Values:
-    def __init__(self,value): self.value=value
+    def __init__(self, value): self.value=value
     def cpu(self): return self
     def tolist(self): return self.value
 
 
-def boxes(coords=(),conf=(),classes=()):
+def boxes(coords=(), conf=(), classes=()):
     return SimpleNamespace(xyxy=Values(list(coords)),conf=Values(list(conf)),cls=Values(list(classes)))
 
 
 class FakeYOLO:
-    def __init__(self,person=False):
-        self.person=person; self.inputs=[]; self.helmet_rows=[([20,20,50,45],.9,1)]
-        self.people=[[20,20,100,180]]; self.last_kwargs=None
-    def predict(self,frames,**kwargs):
+    """Synthetic detections only; no weights, CUDA or real inference."""
+    def __init__(self, person=False):
+        self.person=person
+        self.names={0:'person'} if person else {0:'Hardhat',1:'NO-Hardhat',2:'Safety Vest',3:'NO-Safety Vest'}
+        self.inputs=[]
+        self.ppe_rows=[]
+        self.people=[[20,20,100,180]]
+        self.last_kwargs=None
+
+    def predict(self, frames, **kwargs):
         self.last_kwargs=kwargs
         if self.person:
             self.inputs.append(frames.copy())
             return [SimpleNamespace(boxes=boxes(self.people,[.95]*len(self.people)))]
         self.inputs.extend(frame.copy() for frame in frames)
-        return [SimpleNamespace(boxes=boxes([r[0] for r in self.helmet_rows],[r[1] for r in self.helmet_rows],[r[2] for r in self.helmet_rows]),names={0:'Hardhat',1:'NO-Hardhat',2:'Safety Vest',3:'NO-Safety Vest'}) for _ in frames]
+        return [SimpleNamespace(boxes=boxes([r[0] for r in self.ppe_rows],
+                    [r[1] for r in self.ppe_rows],[r[2] for r in self.ppe_rows]),names=self.names) for _ in frames]
 
 
-def detector():
-    model=PPEDetector()
-    model._person_model=FakeYOLO(True); model._model=FakeYOLO()
-    model.device='cpu'; model.person_classes=[0]; model.ppe_classes=[0,1,2,3]
+def detector(loaded=True):
+    model=PPEDetector.__new__(PPEDetector)
+    model.config={'device':'auto','person_image_size':960,'ppe_image_size':640,
+        'person_confidence':.1,'padding':.1,'batch_size':8,'min_person_height':64,'conflict_margin':.1}
+    model.person_weights=Path('person.pt'); model.weights=Path('ppe.pt')
+    model._lock=Lock(); model.load_count=0; model.device='cpu'
+    model._person_model=FakeYOLO(True) if loaded else None
+    model._model=FakeYOLO() if loaded else None
+    model.person_classes=[0]; model.ppe_classes=[0,1,2,3]
     return model
 
 
+HELMET=([20,20,50,45],.95,0)
+NO_HELMET=([20,20,50,45],.95,1)
+VEST=([15,60,65,120],.95,2)
+NO_VEST=([15,60,65,120],.95,3)
+
+
 class SnapshotTests(unittest.TestCase):
-    def infer(self,model,session,i=0,roi=None,frame=None):
+    def infer(self, model, session=None, i=0, roi=None, frame=None, threshold=.25):
         return model.infer(np.zeros((240,320,3),np.uint8) if frame is None else frame,
-            task_id='a',camera_id='camera-a',frame_id=i,timestamp_ms=i*5000,session=session,roi=roi)
+            task_id='a',camera_id='camera-a',frame_id=i,timestamp_ms=i*5000,
+            session=session or model.create_session(),roi=roi,threshold=threshold)
 
-    def test_single_frame_counts_no_tracking(self):
-        model=detector(); session=model.create_session(); output=self.infer(model,session)
-        self.assertFalse(hasattr(session,'tracker')); self.assertFalse(hasattr(session,'state'))
-        self.assertEqual({m.key:m.value for m in output.statistics if m.display},{'person':1,'no_hardhat':1,'no_safety_vest':0})
-        self.assertTrue(all(a.target_id is None for a in output.annotations))
-        self.assertEqual(model._model.last_kwargs['classes'],[0,1,2,3])
-        model._model.helmet_rows=[([20,20,50,45],.95,0)]
-        output=self.infer(model,session,1)
-        self.assertEqual(next(m.value for m in output.statistics if m.key=='no_hardhat'),0)
-        self.assertIs(next(a for a in output.annotations if a.class_name=='Person').attributes['helmet'],True)
+    def assert_improper(self, output, count):
+        self.assertEqual([(m.key,m.name,m.value,m.unit,m.display) for m in output.statistics],
+                         [('improper_attire','不规范着装人数',count,'人',True)])
+        self.assertEqual(len(output.annotations),count)
+        for annotation in output.annotations:
+            self.assertEqual(annotation.class_name,'improper_attire')
+            self.assertEqual(annotation.label,'不规范着装')
+            self.assertEqual(annotation.level,'warning')
+            self.assertEqual(annotation.type,'bbox')
+            self.assertIsNone(annotation.target_id)
 
-    def test_missing_conflicting_small_and_clipped_heads_are_unknown(self):
-        for rows,person in [([], [20,20,100,180]),
-                            ([([20,20,50,45],.85,0),([20,20,50,45],.82,1)],[20,20,100,180]),
-                            ([([20,20,50,45],.9,1)],[20,20,60,60]),
-                            ([([20,20,50,45],.9,1)],[20,0,100,180])]:
-            model=detector(); model._model.helmet_rows=rows; model._person_model.people=[person]
-            output=self.infer(model,model.create_session())
-            counts={m.key:m.value for m in output.statistics}
-            self.assertEqual(counts['person'],1); self.assertEqual(counts['no_hardhat'],0)
-            self.assertEqual(counts['helmet_unknown'],1)
+    def test_only_both_positive_classes_missing_is_improper(self):
+        cases=[([],1),([NO_HELMET],1),([NO_VEST],1),([NO_HELMET,NO_VEST],1),
+               ([HELMET],0),([VEST],0),([HELMET,VEST],0),
+               ([HELMET,NO_VEST],0),([NO_HELMET,VEST],0)]
+        for rows,expected in cases:
+            with self.subTest(classes=[row[2] for row in rows]):
+                model=detector(); model._model.ppe_rows=rows
+                self.assert_improper(self.infer(model),expected)
 
-    def test_roi_is_cropped_before_both_models_and_boxes_mapped_back(self):
+    def test_positive_evidence_wins_even_when_negative_is_stronger_or_conflicting(self):
+        cases=[([([20,20,50,45],.6,0),NO_HELMET],0),
+               ([([20,20,50,45],.85,0),([20,20,50,45],.82,1)],0),
+               ([([15,60,65,120],.6,2),NO_VEST],0)]
+        for rows,expected in cases:
+            model=detector(); model._model.ppe_rows=rows
+            self.assert_improper(self.infer(model),expected)
+
+    def test_unknown_small_and_edge_people_follow_missing_positive_rule(self):
+        for person in ([20,20,100,180],[20,20,60,60],[20,0,100,180],[20,20,100,239]):
+            with self.subTest(person=person):
+                model=detector(); model._person_model.people=[person]
+                output=self.infer(model)
+                self.assert_improper(output,1)
+                np.testing.assert_allclose(output.annotations[0].coordinates,
+                    np.array(person)/np.array([320,240,320,240]))
+                if person[3]-person[1]<64:
+                    self.assertEqual(model._model.inputs,[])
+
+    def test_positive_detection_at_clipped_edge_still_excludes_person(self):
+        model=detector(); model._person_model.people=[[20,0,100,180]]
+        model._model.ppe_rows=[([20,0,50,30],.95,0)]
+        self.assert_improper(self.infer(model),0)
+
+    def test_only_improper_people_get_full_person_boxes(self):
+        people=[[20,20,100,180],[180,20,260,180]]
+        evidence=[{'helmet':{True:(.9,[30,25,50,45],'Hardhat')},'vest':{}},
+                  {'helmet':{},'vest':{False:(.9,[190,70,240,120],'NO-Safety Vest')}}]
+        output=build_output(people=people,scores=[.95,.85],evidence=evidence,width=320,height=240,
+            task_id='a',camera_id='camera-a',frame_id=4,timestamp_ms=20000,min_height=64,margin=.1)
+        self.assert_improper(output,1)
+        np.testing.assert_allclose(output.annotations[0].coordinates,(180/320,20/240,260/320,180/240))
+        self.assertEqual(output.annotations[0].confidence,.85)
+        self.assertEqual(output.annotations[0].attributes,{'helmet':False,'vest':False})
+
+    def test_roi_is_cropped_before_both_models_and_person_box_mapped_back(self):
         model=detector(); model._person_model.people=[[10,10,70,110]]
-        model._model.helmet_rows=[([15,15,35,30],.9,1)]
+        model._model.ppe_rows=[([15,15,35,30],.9,1)]
         frame=np.full((200,400,3),255,np.uint8); frame[40:160,100:300]=10
-        output=self.infer(model,model.create_session(),roi=(.25,.2,.75,.8),frame=frame)
+        output=self.infer(model,roi=(.25,.2,.75,.8),frame=frame)
         self.assertEqual(model._person_model.inputs[0].shape,(120,200,3))
         self.assertTrue(all(np.all(image==10) for image in model._person_model.inputs+model._model.inputs))
-        annotation=next(a for a in output.annotations if a.class_name=='Person')
-        np.testing.assert_allclose(annotation.coordinates,(.275,.25,.425,.75))
-        self.assertEqual(next(m.value for m in output.statistics if m.key=='no_hardhat'),1)
+        self.assert_improper(output,1)
+        np.testing.assert_allclose(output.annotations[0].coordinates,(.275,.25,.425,.75))
 
-    def test_helmet_and_vest_states_are_independent_in_each_snapshot(self):
+    def test_positive_detection_must_belong_to_person(self):
+        model=detector(); model._model.ppe_rows=[([170,20,200,40],.95,0)]
+        self.assert_improper(self.infer(model),1)
+        self.assertIsNone(owner_of([170,20,200,40],model._person_model.people,'helmet'))
+
+    def test_threshold_is_forwarded_and_each_snapshot_is_independent(self):
         model=detector(); session=model.create_session()
-        for i,(helmet_class,vest_class) in enumerate([(0,2),(0,3),(1,2),(1,3)]):
-            model._model.helmet_rows=[([20,20,50,45],.95,helmet_class),([15,60,65,120],.95,vest_class)]
-            output=self.infer(model,session,i)
-            counts={m.key:m.value for m in output.statistics}
-            self.assertEqual(counts['no_hardhat'],int(helmet_class==1))
-            self.assertEqual(counts['no_safety_vest'],int(vest_class==3))
-            self.assertEqual(counts['hardhat']+counts['no_hardhat']+counts['helmet_unknown'],1)
-            self.assertEqual(counts['safety_vest']+counts['no_safety_vest']+counts['vest_unknown'],1)
-            person=next(a for a in output.annotations if a.class_name=='Person')
-            self.assertEqual(person.attributes,{'helmet':helmet_class==0,'vest':vest_class==2})
-            self.assertEqual(len(output.annotations),3)
-            self.assertEqual(len({a.id for a in output.annotations}),3)
-
-    def test_vest_unknown_conflict_and_clipping_do_not_mark_as_missing(self):
-        cases=[([], [20,20,100,180]),
-            ([([15,60,65,120],.90,2),([15,60,65,120],.87,3)],[20,20,100,180]),
-            ([([15,60,65,120],.95,3)],[20,20,100,239])]
-        for rows,person in cases:
-            model=detector();model._person_model.people=[person];model._model.helmet_rows=rows
-            output=self.infer(model,model.create_session())
-            counts={m.key:m.value for m in output.statistics}
-            self.assertEqual(counts['no_safety_vest'],0);self.assertEqual(counts['vest_unknown'],1)
-        model=detector();model._person_model.people=[[20,0,100,180]]
-        model._model.helmet_rows=[([15,60,65,120],.95,3)]
-        output=self.infer(model,model.create_session())
-        person=next(a for a in output.annotations if a.class_name=='Person')
-        self.assertIsNone(person.attributes['helmet']);self.assertIs(person.attributes['vest'],False)
+        self.assert_improper(self.infer(model,session,threshold=.4),1)
+        self.assertEqual(model._model.last_kwargs['conf'],.4)
+        model._model.ppe_rows=[HELMET]
+        self.assert_improper(self.infer(model,session,i=1),0)
+        model._model.ppe_rows=[]
+        self.assert_improper(self.infer(model,session,i=2),1)
+        self.assertFalse(hasattr(session,'tracker'))
+        self.assertFalse(hasattr(session,'state'))
 
     def test_vest_ownership_uses_torso_instead_of_head(self):
         people=[[20,20,100,180],[80,20,160,180]]
@@ -108,12 +149,9 @@ class SnapshotTests(unittest.TestCase):
         self.assertIsNone(owner_of([35,70,65,120],people,'helmet'))
         self.assertIsNone(owner_of([35,20,65,35],people,'vest'))
 
-    def test_unique_head_owner_and_empty_frame(self):
-        people=[[20,20,100,180],[40,20,120,180]]
-        self.assertIn(owner_of([50,25,70,45],people),(0,1))
+    def test_empty_frame_emits_zero_and_no_boxes(self):
         model=detector(); model._person_model.people=[]
-        output=self.infer(model,model.create_session())
-        self.assertTrue(all(m.value==0 for m in output.statistics)); self.assertEqual(output.annotations,[])
+        self.assert_improper(self.infer(model),0)
         self.assertEqual(model._model.inputs,[])
 
 

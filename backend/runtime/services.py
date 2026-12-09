@@ -104,9 +104,9 @@ class ServiceRegistry:
 def default_registry():
     registry = ServiceRegistry()
     registry.register(IncrementService({
-        'id': 'increment_001_ppe', 'name': '增量1 · 人数、安全着装(安全帽、安全服)检测', 'version': '2.1.0',
-        'category': '工地防护用品', 'metricLabel': '未戴安全帽人数',
-        'description': '单帧人员、安全帽及安全服检测，默认每5秒一次；不跟踪、不跨帧确认，证据不足时保留未知。',
+        'id': 'increment_001_ppe', 'name': '增量1 · 不规范着装检测', 'version': '3.0.0',
+        'category': '工地防护用品', 'metricLabel': '不规范着装人数',
+        'description': '仅统计安全帽与安全服均未检出的不规范着装人员，只输出这些人员的全身框；默认每5秒独立检测一次。',
         'requiresRegion': False, 'supportsEvents': False, 'streamProtocol': 'frame_ack_v1',
     }, PPEDetector, lambda: all((INCREMENT / 'weights' / f).is_file() for f in ('best.pt', 'yolo11s.pt')) and find_spec('ultralytics') is not None))
     registry.register(IncrementService({

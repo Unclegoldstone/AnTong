@@ -12,7 +12,7 @@ export const emptyStats = (): Stats => ({ current: 0, total: null, events: 0, fr
 export function primaryCount(metrics: Metric[], incrementId: string): number {
   if (incrementId === 'increment_003_danger_area') return metrics.find(m => m.key === 'intrusion_person')?.value || 0
   if (incrementId === 'increment_002_fire_smoke') return metrics.filter(m => ['fire', 'smoke'].includes(m.key)).reduce((sum, m) => sum + m.value, 0)
-  return metrics.find(m => m.key === 'no_hardhat')?.value || 0
+  return metrics.find(m => m.key === 'improper_attire')?.value || 0
 }
 export function validateSettings(s: Settings, requiresRegion = false): string | null {
   if (!s.incrementId) return '请选择模型增量'
@@ -90,12 +90,23 @@ export function statsCsv(source: Source, increment: string, stats: Stats, mode: 
 }
 
 export const annotationClasses = [
-  { key: 'Person', name: '人员' }, { key: 'Hardhat', name: '已戴安全帽' },
-  { key: 'NO-Hardhat', name: '未戴安全帽' },
-  { key: 'Safety Vest', name: '已穿安全服' }, { key: 'NO-Safety Vest', name: '未穿安全服' },
+  { key: 'improper_attire', name: '不规范着装人员' },
+  { key: 'Person', name: '人员', legacy: true }, { key: 'Hardhat', name: '已戴安全帽', legacy: true },
+  { key: 'NO-Hardhat', name: '未戴安全帽', legacy: true },
+  { key: 'Safety Vest', name: '已穿安全服', legacy: true }, { key: 'NO-Safety Vest', name: '未穿安全服', legacy: true },
   { key: 'danger_zone', name: '危险区域' }, { key: 'danger_person', name: '区域检测人员' }, { key: 'intrusion_person', name: '入侵人员' },
   { key: 'fire', name: '明火' }, { key: 'smoke', name: '烟雾' },
 ]
+// Live PPE settings expose only the new person-level violation class.
+// Explicit classNames still support immutable historical evidence.
+export function annotationOptions(incrementIds?: string[], classNames?: string[]): {key:string;name:string}[] {
+  if (classNames) return [...new Set(classNames)].map(key => ({key,name:annotationClasses.find(c => c.key === key)?.name || key}))
+  return annotationClasses.filter(item => {
+    if (item.legacy) return false
+    const id = ['fire','smoke'].includes(item.key) ? 'increment_002_fire_smoke' : ['danger_zone','danger_person','intrusion_person'].includes(item.key) ? 'increment_003_danger_area' : 'increment_001_ppe'
+    return !incrementIds || incrementIds.includes(id)
+  })
+}
 // 补齐旧配置，复制嵌套类别，避免审阅设置影响正在播放的输入源。
 export function normalizeDisplaySettings(value?: DisplaySettings): DisplaySettings & {enabled:boolean;confidence:boolean;ids:boolean;fills:boolean;roi:boolean;frameInfo:boolean} {
   const classes: DisplaySettings['classes'] = Object.fromEntries(annotationClasses.map(c=>[c.key,{enabled:true,labels:true,boxes:true}]))

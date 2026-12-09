@@ -1,20 +1,46 @@
-import os
+import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import numpy as np
-from increments.increment_001_ppe.inference import PPEDetector
+
+from increments.increment_001_ppe.tests.test_snapshot import detector, FakeYOLO
 
 
-class RealInferenceTests(unittest.TestCase):
-    def test_shared_models_and_independent_single_frame_sessions(self):
-        model=PPEDetector(); a=model.create_session(); b=model.create_session()
-        for session in [a,b]:
-            out=model.infer(np.zeros((240,320,3),np.uint8),task_id='a',camera_id='b',frame_id=0,timestamp_ms=0,session=session)
-            self.assertEqual(len([m for m in out.statistics if m.display]),3)
-            self.assertFalse(hasattr(session,'tracker'))
+class InferenceTests(unittest.TestCase):
+    def test_models_are_loaded_once_and_snapshot_sessions_are_independent(self):
+        model=detector(loaded=False)
+        created=[]
+        def fake_yolo(path):
+            created.append(path)
+            return FakeYOLO(person=path=='person.pt')
+        fake_torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda:False))
+        with patch.dict(sys.modules,{'torch':fake_torch,'ultralytics':SimpleNamespace(YOLO=fake_yolo)}):
+            a=model.create_session(); b=model.create_session()
+            for session in (a,b):
+                output=model.infer(np.zeros((240,320,3),np.uint8),task_id='a',camera_id='b',
+                    frame_id=0,timestamp_ms=0,session=session)
+                self.assertEqual([(m.key,m.value) for m in output.statistics],[('improper_attire',1)])
+                self.assertFalse(hasattr(session,'tracker'))
+        self.assertEqual(created,['person.pt','ppe.pt'])
         self.assertEqual(model.load_count,1)
-        model.finish_session(a,0,'stopped')
-        with self.assertRaises(ValueError):
-            model.infer(np.zeros((240,320,3),np.uint8),task_id='a',camera_id='b',frame_id=1,timestamp_ms=5000,session=a)
+        self.assertIsNot(a,b)
+        self.assertEqual((a.last_frame,b.last_frame),(0,0))
+
+    def test_finished_session_rejects_more_frames(self):
+        model=detector(); session=model.create_session()
+        model.finish_session(session,0,'stopped')
+        with self.assertRaisesRegex(ValueError,'快照会话已结束'):
+            model.infer(np.zeros((240,320,3),np.uint8),task_id='a',camera_id='b',
+                frame_id=0,timestamp_ms=0,session=session)
+
+    def test_frame_order_is_checked_per_session(self):
+        model=detector(); session=model.create_session()
+        frame=np.zeros((240,320,3),np.uint8)
+        model.infer(frame,task_id='a',camera_id='b',frame_id=0,timestamp_ms=0,session=session)
+        with self.assertRaisesRegex(ValueError,'帧顺序或时间戳无效'):
+            model.infer(frame,task_id='a',camera_id='b',frame_id=0,timestamp_ms=1,session=session)
 
 
 if __name__=='__main__': unittest.main()
