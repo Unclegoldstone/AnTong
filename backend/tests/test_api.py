@@ -1,3 +1,4 @@
+from task_test_support import ppe_registry
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,7 +27,7 @@ class ApiTests(unittest.TestCase):
                 self.assertEqual(list((Path(tmp) / "videos").iterdir()), [])
                 self.assertEqual(client.post("/api/v1/tasks", json={"source_id": "../../bad", "source_type": "file", "settings": {"incrementId": "increment_001_ppe", "snapshotInterval": 0}}).status_code, 404)
 
-    def test_real_video_all_frames_via_websocket(self):
+    def test_uploaded_video_analyzes_all_frames_with_latest_frame_observer(self):
         # 动态生成 6 帧录像，不把媒体样例复制到增量内。
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
             root = Path(tmp)
@@ -36,7 +37,7 @@ class ApiTests(unittest.TestCase):
             for i in range(6):
                 writer.write(np.full((240, 320, 3), i * 10, np.uint8))
             writer.release()
-            manager = TaskManager(root)
+            manager = TaskManager(root, ppe_registry())
             with patch("api.routes.DATA", root), patch("api.routes.manager", manager), TestClient(app) as client:
                 with video.open("rb") as file:
                     response = client.post("/api/v1/videos", files={"file": ("six.avi", file, "video/avi")})
@@ -48,6 +49,8 @@ class ApiTests(unittest.TestCase):
                 with client.websocket_connect(f"/api/v1/tasks/{task_id}/stream") as socket:
                     while True:
                         packet = socket.receive_json()
+                        if packet["type"] == "task":
+                            continue
                         if packet["type"] != "frame":
                             self.assertEqual(packet["type"], "complete", packet)
                             self.assertEqual(packet["reason"], "eof")
@@ -61,7 +64,9 @@ class ApiTests(unittest.TestCase):
                         self.assertEqual({m["key"] for m in stats if m["display"]}, {"person", "no_hardhat", "no_safety_vest"})
                         self.assertFalse(any(m["scope"] == "task_total" for m in stats))
                         socket.send_json({"type": "ack", "frame_id": packet["frame_id"]})
-                self.assertEqual(seen, list(range(6)))
+                self.assertTrue(seen)
+                self.assertEqual(seen, sorted(set(seen)))
+                self.assertTrue(set(seen).issubset(set(range(6))))
                 snapshot = client.get(f"/api/v1/tasks/{task_id}/result").json()
                 self.assertEqual(snapshot["processed_frames"], 6)
                 self.assertEqual(manager.model().load_count, 1)

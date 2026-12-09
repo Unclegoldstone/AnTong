@@ -1,14 +1,20 @@
+import type { ServerTask } from './backgroundTasks'
 import type { SavedInput } from './inputPersistence'
 import type { Increment, Settings, Source, IncrementOutput, DisplaySettings, VideoExportJob, ViolationRecord } from './types'
 import type { SpeakerCatalog, SpeakerJob, SpeakerSettings } from './types'
 import { defaultSpeakerSettings } from './speakers.ts'
 
+export class ApiError extends Error {
+  status: number
+  constructor(status: number, message: string) { super(message); this.status = status }
+}
+
 // 后端约定独立收敛在此；API 模式请求失败时不会替换为假结果。
-async function request<T>(base: string, path: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(base.replace(/\/$/, '') + path, { ...options, signal: AbortSignal.timeout(10000) })
+async function request<T>(base: string, path: string, options: RequestInit = {}, timeoutMs = 10000): Promise<T> {
+  const response = await fetch(base.replace(/\/$/, '') + path, { ...options, signal: AbortSignal.timeout(timeoutMs) })
   if (!response.ok) {
     const body = await response.text()
-    throw new Error(`后端返回 ${response.status}${body ? '：' + body.slice(0, 120) : ''}`)
+    throw new ApiError(response.status, `后端返回 ${response.status}${body ? '：' + body.slice(0, 120) : ''}`)
   }
   return response.json() as Promise<T>
 }
@@ -29,6 +35,8 @@ async function prepare(base: string, source: Source): Promise<UploadedVideo> {
   return uploaded
 }
 export const api = {
+  alarmDownload: (base: string, id: string) => base.replace(/\/$/, '') + '/api/v1/tasks/' + encodeURIComponent(id) + '/alarms',
+  tasks: (base: string) => request<{items: ServerTask[]}>(base, '/api/v1/tasks?active_only=true'),
   inputConfiguration: (base: string) => request<{ inputs: SavedInput[] }>(base, '/api/v1/configuration/inputs'),
   saveInputConfiguration: (base: string, inputs: SavedInput[]) => request<{ ok: boolean }>(base, '/api/v1/configuration/inputs', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ inputs }) }),
   videoContent: (base: string, id: string) => base.replace(/\/$/, '') + '/api/v1/videos/' + encodeURIComponent(id) + '/content',
@@ -51,7 +59,7 @@ export const api = {
     if (source.file) {
       sourceId = (await prepare(base, source)).id
     }
-    return request<{ id: string; stream_url: string }>(base, '/api/v1/tasks', {
+    return request<{ id: string; stream_url: string; background: boolean; task?: ServerTask }>(base, '/api/v1/tasks', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ stream_url: source.streamUrl || undefined, source_id: sourceId, input_id: source.id, source_type: source.kind,
         speaker: { ...defaultSpeakerSettings(source.speaker), enabled: false }, // 暂停播报，忽略旧输入源的启用状态。
@@ -67,18 +75,8 @@ export const api = {
     })
   },
   exportStatus: (base: string, id: string) => request<VideoExportJob>(base, `/api/v1/exports/${encodeURIComponent(id)}`),
-  stop: (base: string, id: string) => request<{ ok: boolean }>(base, `/api/v1/tasks/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
-  result: (base: string, id: string) => request<{
-    status: 'running' | 'finished' | 'error'
-    elapsed: number
-    processed_frames: number
-    total_frames: number
-    last_output: IncrementOutput | null
-    reason?: string
-    error?: string
-    // 秒，相对于当前媒体时间轴；无对齐信息时前端不绘制实时框。
-    mediaTime?: number
-  }>(base, `/api/v1/tasks/${encodeURIComponent(id)}/result`),
+  stop: (base: string, id: string) => request<{ ok: boolean }>(base, `/api/v1/tasks/${encodeURIComponent(id)}/stop`, { method: 'POST' }, 120000),
+  result: (base: string, id: string) => request<ServerTask>(base, `/api/v1/tasks/${encodeURIComponent(id)}/result`),
   streamUrl(base: string, id: string) {
     const url = new URL(base.replace(/\/$/, '') + `/api/v1/tasks/${encodeURIComponent(id)}/stream`)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'

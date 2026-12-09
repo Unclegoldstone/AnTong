@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
-import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Cctv, Check, ChevronDown, CircleStop, Clock3, Expand, Eye, FileVideo, FolderOpen, Info, Layers3, Link2, LoaderCircle, MapPin, Maximize2, Pause, Play, Plus, RefreshCw, ScanEye, Search, Settings, Settings2, ShieldCheck, SlidersHorizontal, SquareDashed, Trash2, Unplug, Video, Volume2, VolumeX, X } from 'lucide-vue-next'
+import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Cctv, Check, ChevronDown, CircleStop, Clock3, Expand, Eye, FileVideo, FolderOpen, Info, Layers3, Link2, LoaderCircle, MapPin, Maximize2, Pause, Play, Plus, RefreshCw, ScanEye, Search, Settings, Settings2, SlidersHorizontal, SquareDashed, Trash2, Unplug, Video, Volume2, VolumeX, X } from 'lucide-vue-next'
 import GlobalSettings from './components/GlobalSettings.vue'
 import ViolationReview from './components/ViolationReview.vue'
 import DetectionOverlay from './components/DetectionOverlay.vue'
 import AnnotationSettings from './components/AnnotationSettings.vue'
 import SnapshotPanel from './components/SnapshotPanel.vue'
 import IndustrialScene from './components/IndustrialScene.vue'
+import { api } from './api'
 import { useWorkbench } from './composables/useWorkbench'
 import { clock, fileSize, normalizedRect, statsCsv, alarmTime, dangerPolygonIssue, validateSettings } from './lib'
 import type { Box, Mode, Source, Detection } from './types'
@@ -77,6 +78,7 @@ const editorName = ref('')
 const editorCode = ref('')
 const editorRecording = ref(true)
 const sourceEditorOpen = ref(false)
+const savingSource = ref(false)
 const violationReview = ref<InstanceType<typeof ViolationReview>>()
 watch(() => [source.value?.id, source.value?.streamUrl, current.value?.status, baseUrl.value, mode.value], () => {
   networkPreviewSocket?.close()
@@ -181,6 +183,7 @@ function importEditorFile(event: Event) {
   input.value = ''
 }
 async function saveSource() {
+  if (savingSource.value) return
   if (editorId.value && ['running', 'starting', 'stopping'].includes(tasks[editorId.value]?.status || '')) return w.notify('请先停止该输入源的分析')
   let content = editorAssets.value.find(s => s.id === editorContent.value)
   if (editorKind.value === 'camera' && editorCameraMode.value === 'url') {
@@ -197,8 +200,12 @@ async function saveSource() {
   else { const input = w.addInput(editorName.value, content); input.loop = content.kind === 'file' && editorLoop.value }
   const configured = editorId.value ? inputs.value.find(s => s.id === editorId.value) : source.value
   if (configured) { if (editorCode.value) configured.recordingCode = editorCode.value; configured.recordViolations = editorRecording.value; }
-  await w.persistNow()
-  sourceDialog.value?.close()
+  // Keep the new source's ID so a failed save retries the same source.
+  if (configured) { editorId.value = configured.id; editorCode.value = configured.recordingCode || '' }
+  savingSource.value = true
+  try {
+    if (await w.persistNow()) sourceDialog.value?.close()
+  } finally { savingSource.value = false }
 }
 const video = ref<HTMLVideoElement>()
 const frame = ref<HTMLElement>()
@@ -290,7 +297,7 @@ const chartPoints = computed(() => {
   const max = Math.max(2, ...history)
   return history.map((value, i) => `${10 + (i / 29) * 290},${67 - (value / max) * 50}`).join(' ')
 })
-const taskStatus = computed(() => current.value?.completionReason === 'eof' ? '已完成' : current.value ? taskLabels[current.value.status] : '未选择')
+const taskStatus = computed(() => current.value?.background && current.value.status === 'running' && current.value.streamConnected === false ? '结果重连中' : current.value?.completionReason === 'eof' ? '已完成' : current.value ? taskLabels[current.value.status] : '未选择')
 
 function changeModel() {
   drawingZone.value = false; zonePoints.value = []
@@ -403,6 +410,13 @@ function boxStyle(box: Box) {
 }
 function exportAlarms() {
   if (!current.value?.alarmRecords?.length) return
+  if (mode.value === 'api' && current.value.taskId) {
+    const anchor = document.createElement('a')
+    anchor.href = api.alarmDownload(baseUrl.value, current.value.taskId)
+    anchor.download = `AnTong-alarms-${current.value.taskId}.jsonl`
+    anchor.click()
+    return
+  }
   const data = { task_id: current.value.taskId, source_name: source.value?.name, alarms: current.value.alarmRecords }
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
   const a = document.createElement('a')
@@ -486,7 +500,7 @@ function onMediaError() {
           <div class="video-heading"><div><span class="live-dot" :class="{ active: current?.status === 'running' }"></span><h2>{{ source?.name || '请选择输入源' }}</h2><span v-if="source" class="source-type">{{ source.kind === 'camera' ? '摄像头' : '本地视频' }}</span></div><button class="icon-button" aria-label="全屏播放" :disabled="!source" @click="fullScreen"><Expand :size="17" /></button></div>
           <div ref="playerContainer" class="player-container">
             <div class="video-mat">
-              <div ref="frame" class="video-frame" :class="{ drawing: drawing || drawingZone }" :style="{ aspectRatio: mediaRatio }" @pointerdown="drawDown" @pointermove="drawMove" @pointerup="drawUp" @pointercancel="cancelDraw" @lostpointercapture="cancelDraw" @dragstart.prevent>
+              <div ref="frame" class="video-frame" :class="{ drawing: drawing || drawingZone }" :style="{ aspectRatio: mediaRatio, '--media-ratio': mediaRatio }" @pointerdown="drawDown" @pointermove="drawMove" @pointerup="drawUp" @pointercancel="cancelDraw" @lostpointercapture="cancelDraw" @dragstart.prevent>
                 <img v-if="isProcessed" class="processed-frame" :draggable="false" :src="current?.frameImage" alt="真实模型已处理的视频帧" />
                 <img v-else-if="networkPreview" class="processed-frame" :src="networkPreview" alt="网络摄像头实时预览" /><div v-else-if="networkPreviewError" class="video-placeholder"><h3>摄像头预览失败</h3><p>{{ networkPreviewError }}</p></div><div v-else-if="processingPending" class="video-placeholder"><LoaderCircle class="spin" :size="38" /><h3>{{ current?.seeking ? '正在定位推理位置' : '正在准备真实推理' }}</h3><p>处理完成后显示对应帧与标记</p></div>
                 <div v-else-if="mode === 'api' && current?.status === 'running' && current.playbackPaused && !current.frameImage" class="video-placeholder"><Pause :size="38" /><h3>分析已暂停</h3><p>已定位至 {{ displayedTime.toFixed(1) }} 秒，点击播放后从此处推理</p></div>
@@ -513,12 +527,9 @@ function onMediaError() {
           <div v-if="drawingZone" class="zone-edit-toolbar"><span>逐点点击画面绘制多边形（{{zonePoints.length}}点）</span><button @click="zonePoints.pop()">撤销顶点</button><button :disabled="zonePoints.length<3" @click="saveZone">闭合并添加</button><button @click="drawingZone=false;zonePoints=[]">取消</button></div>
           <div v-if="returnToIncrementDialog" class="zone-edit-toolbar"><span>在视频画面中完成区域设置后返回参数弹窗</span><button type="button" @click="finishIncrementRegion">返回参数设置</button></div>
           <div class="analysis-toolbar"><span class="analysis-badge" :class="current?.status"><span class="status-dot" :class="current?.status === 'running' ? 'green' : current?.status === 'error' ? 'red' : 'gray'"></span>{{ taskStatus }}</span><span class="active-model"><Layers3 :size="13" />{{ activeModel?.name || '未配置增量' }}</span><span class="toolbar-spacer"></span><button :class="['toolbar-button', { toggled: showOverlay }]" :aria-pressed="showOverlay" @click="showOverlay = !showOverlay"><Eye :size="14" />结果叠加</button><button class="toolbar-button" :class="{ toggled: drawing }" :disabled="!source || locked || !!mediaError" :aria-pressed="drawing" @click="beginRoi()"><SquareDashed :size="14" />{{ drawing ? '取消选择ROI' : '选择ROI' }}</button></div>
-          <div v-if="mode === 'mock'" class="demo-notice"><Info :size="14" /><span>当前为前端演示，画面标注与统计均为模拟数据；本地视频仅预览，未执行真实推理。</span></div>
-          <div v-else-if="current?.error" class="error-banner"><Info :size="15" /><span>{{ current.error }}</span></div>
-          <div v-else-if="mode === 'api'" class="sync-notice"><span v-if="source?.incrementIds?.length === 1 && source.incrementIds[0] === 'increment_001_ppe' && (current?.settings.snapshotInterval ?? 5) > 0">视频逐帧播放；每 {{ current?.settings.snapshotInterval ?? 5 }} 秒独立检测一次。统计为最近采样结果，检测框仅显示在对应采样帧。</span><span v-else-if="current?.completionReason === 'eof' && (current.hasSeek || current.startPosition)">已分析至视频末尾，共处理 {{ current.stats.frames }} 帧；跳过的部分未计入分析。</span><span v-else-if="current?.completionReason === 'eof'">已完整处理 {{ current.stats.frames }} / {{ current.totalFrames }} 帧；统计对应画面当前帧。</span><span v-else>真实推理：先处理再显示，画面、统计量与视频标记严格对应；离线逐帧不跳帧。</span></div>
+          <div v-if="current?.error" class="error-banner"><Info :size="15" /><span>{{ current.error }}</span></div>
         </div>
 
-        <div class="workspace-footnote"><ShieldCheck :size="13" /><span>独立配置每路输入源 · 共享模型执行能力</span><span class="footnote-right">ANTONG VISION / 0.1</span></div>
       </section>
 
       <!-- C 栏：设置与统计绑定当前输入源，运行期间固定配置。 -->
@@ -565,7 +576,7 @@ function onMediaError() {
           </div>
           <div v-else-if="!current?.output?.statistics.length && !(mode === 'mock' && current?.stats.frames)" class="statistics-empty">开始分析后，显示当前增量的统计个数</div>
           <div v-if="mode === 'api' && ['increment_002_fire_smoke','increment_003_danger_area'].includes(current?.draft.incrementId || '')" class="alarm-history">
-            <div class="alarm-history-heading"><h3>确认告警记录</h3><button type="button" class="text-button" :disabled="!current.alarmRecords?.length" @click="exportAlarms">导出记录</button></div>
+            <div class="alarm-history-heading"><h3>确认告警记录（最近500条）</h3><button type="button" class="text-button" :disabled="!current.alarmRecords?.length" @click="exportAlarms">导出记录</button></div>
             <p class="count-caption">视频显示确认时所在秒数；摄像头显示北京时间。</p>
             <ol v-if="current.alarmRecords?.length"><li v-for="alarm in [...current.alarmRecords].filter(a=>a.increment_id===current.draft.incrementId).reverse()" :key="alarm.id"><div><b>{{ alarm.kind === 'intrusion' ? '危险区入侵报警' : alarm.kind === 'fire' ? '明火报警' : '烟雾报警' }}</b><time>{{ alarmTime(alarm) }}</time></div><small>{{alarm.region_name || '区域 #' + alarm.event_id}} · 第 {{ alarm.cycle_index }} 轮 · 片段 {{ alarm.segment_index }}</small></li></ol>
             <p v-else class="alarm-history-empty">暂无已确认告警</p>
@@ -639,7 +650,7 @@ function onMediaError() {
       <template v-if="editorKind === 'camera'"><label class="modal-label">接入方式</label><select v-model="editorCameraMode"><option value="url">粘贴 RTSP URL 地址</option><option value="list">选择已配置或本机摄像头</option></select><template v-if="editorCameraMode === 'url'"><label class="modal-label" for="stream-url">RTSP URL 视频地址</label><input id="stream-url" v-model="editorStreamUrl" type="url" autocomplete="off" placeholder="rtsp://用户名:密码@录像机IP:554/Streaming/Channels/102" /><p class="modal-hint">填写包含设备IP、端口和通道路径的完整RTSP URL；需要认证时包含账号密码，特殊字符需URL编码。由后端通过TCP取流，保存后可预览并开始分析。</p></template><template v-else><label class="modal-label" for="input-content">选择摄像头</label><select id="input-content" v-model="editorContent"><option value="" disabled>请选择摄像头</option><option v-for="asset in editorAssets" :key="asset.id" :value="asset.id">{{asset.name}}</option></select><button type="button" class="text-button" :disabled="loading || mode !== 'api'" @click="refreshEditorCameras">刷新网络摄像头</button><button type="button" class="text-button" :disabled="detectingCamera || mode !== 'api'" @click="detectEditorCameras">{{detectingCamera ? '正在检测…' : '检测本机摄像头'}}</button><p v-if="cameraMessage" class="modal-hint" role="status">{{cameraMessage}}</p><p class="modal-hint">网络摄像头从后端配置加载；本机摄像头需单独检测。请先连接真实后端，再刷新网络摄像头。</p></template></template>
       <div v-if="editorKind === 'file'" class="editor-upload"><span>视频文件</span><div class="editor-file-picker"><button type="button" class="secondary-button" @click="chooseEditorVideo">选择文件</button><span class="editor-file-name" aria-live="polite">{{ editorFileName || '未选择文件' }}</span></div><input ref="editorFileInput" hidden tabindex="-1" type="file" accept="video/*,.mkv,.avi,.mov" aria-label="导入输入源视频" @change="importEditorFile" /></div>
       <label v-if="editorKind === 'file'" class="loop-option"><input v-model="editorLoop" type="checkbox" />循环分析此视频</label><p class="modal-hint">同一个文件或设备可以用于多个输入源；各输入源独立选择增量、参数和运行状态。</p>
-      <p class="modal-hint" role="status">{{ w.persistenceStatus.value }}</p><div class="modal-footer"><button type="button" class="secondary-button" @click="sourceDialog?.close()">取消</button><button class="primary-button" type="submit">{{ editorId ? '保存输入源' : '添加输入源' }}</button></div></form></dialog>
+      <p class="modal-hint" role="status">{{ w.persistenceStatus.value }}</p><div class="modal-footer"><button type="button" class="secondary-button" @click="sourceDialog?.close()">取消</button><button class="primary-button" type="submit" :disabled="savingSource">{{ savingSource ? '正在保存…' : editorId ? '保存输入源' : '添加输入源' }}</button></div></form></dialog>
     <dialog ref="connectionDialog" class="modal"><form @submit.prevent="applyConnection"><div class="modal-heading"><h2><Link2 :size="19" />服务连接</h2><button type="button" class="icon-button" aria-label="关闭连接设置" @click="connectionDialog?.close()"><X :size="18" /></button></div><p>演示模式不连接设备、不加载模型。真实模式只显示后端返回的数据。</p><label class="modal-label" for="connection-mode">数据模式</label><select id="connection-mode" v-model="connectionMode"><option value="mock">前端演示模式</option><option value="api">连接真实后端</option></select><label class="modal-label" for="backend-url">后端服务地址</label><input id="backend-url" v-model="connectionUrl" type="url" :disabled="connectionMode === 'mock'" placeholder="http://127.0.0.1:8000" /><p class="modal-hint">摄像头可在输入源设置中直接粘贴 RTSP URL 地址。</p><div class="modal-footer"><button type="button" class="secondary-button" @click="connectionDialog?.close()">取消</button><button type="submit" class="primary-button" :disabled="loading">{{ loading ? '正在连接…' : '应用连接' }}</button></div></form></dialog>
   </div>
 </template>

@@ -1,3 +1,5 @@
+import time
+from task_test_support import frame_packet, completed_packet
 import json
 import tempfile
 import unittest
@@ -66,48 +68,58 @@ class SeekTests(unittest.TestCase):
             self.assertEqual(b.seek_seq, 0)
             manager.finish(a, 'stopped'); manager.finish(b, 'stopped')
 
-    def test_paused_seek_decodes_without_inference_until_resume(self):
+    def test_paused_seek_shows_target_frame_then_waits_for_resume(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
-            manager, task = self.setup_task(tmp)
+            manager, task = self.setup_task(tmp, loop=True)
             with patch('api.routes.manager', manager), TestClient(app) as client:
-                with client.websocket_connect(f'/api/v1/tasks/{task.id}/stream') as ws:
-                    self.assertEqual(ws.receive_json()['frame_id'], 0)
-                    ws.send_json({'type': 'seek', 'position_ms': 200, 'seek_seq': 1, 'paused': True})
-                    reply = ws.receive_json()
-                    self.assertEqual(reply['type'], 'seeked')
-                    self.assertTrue(reply['paused'])
-                    self.assertEqual(task.frames, 1)
-                    self.assertFalse(task.sessions)
-                    self.assertIsNotNone(task.pending_frame)
-                    self.assertEqual(client.get(f'/api/v1/tasks/{task.id}/result').json()['processed_frames'], 1)
-                    ws.send_json({'type': 'resume', 'seek_seq': 1})
-                    packet = ws.receive_json()
-                    self.assertEqual(packet['frame_id'], 1)
-                    self.assertEqual(packet['media_frame_index'], 2)
-                    ws.send_json({'type': 'ack', 'frame_id': 1, 'seek_seq': 1})
-                    self.assertEqual(ws.receive_json()['reason'], 'eof')
-                self.assertEqual(task.frames, 2)
+                try:
+                    with client.websocket_connect(f'/api/v1/tasks/{task.id}/stream') as ws:
+                        frame_packet(ws)
+                        ws.send_json({'type': 'seek', 'position_ms': 200, 'seek_seq': 1, 'paused': True})
+                        reply = ws.receive_json()
+                        self.assertEqual(reply['type'], 'seeked')
+                        self.assertTrue(reply['paused'])
+                        packet = frame_packet(ws)
+                        self.assertEqual(packet['media_frame_index'], 2)
+                        self.assertEqual(packet['seek_seq'], 1)
+                        ws.send_json({'type': 'ack', 'frame_id': packet['frame_id'], 'seek_seq': 1})
+                        paused_count = task.frames
+                        time.sleep(.15)
+                        self.assertEqual(task.frames, paused_count)
+                        self.assertTrue(client.get(f'/api/v1/tasks/{task.id}/result').json()['paused'])
+                        ws.send_json({'type': 'resume', 'seek_seq': 1})
+                        resumed = frame_packet(ws)
+                        self.assertGreater(resumed['frame_id'], packet['frame_id'])
+                        ws.send_json({'type': 'stop'})
+                        self.assertEqual(completed_packet(ws)['reason'], 'stopped')
+                finally:
+                    manager.shutdown()
 
     def test_running_seek_and_late_ack_do_not_advance_wrong_segment(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
-            manager, task = self.setup_task(tmp)
+            manager, task = self.setup_task(tmp, loop=True)
             with patch('api.routes.manager', manager), TestClient(app) as client:
-                with client.websocket_connect(f'/api/v1/tasks/{task.id}/stream') as ws:
-                    ws.receive_json()
-                    ws.send_json({'type': 'seek', 'position_ms': 100, 'seek_seq': 1, 'paused': False})
-                    self.assertEqual(ws.receive_json()['type'], 'seeked')
-                    packet = ws.receive_json()
-                    self.assertEqual(packet['media_frame_index'], 1)
-                    ws.send_json({'type': 'ack', 'frame_id': 0, 'seek_seq': 0})
-                    ws.send_json({'type': 'ack', 'frame_id': 1, 'seek_seq': 1})
-                    self.assertEqual(ws.receive_json()['media_frame_index'], 2)
-                    ws.send_json({'type': 'seek', 'position_ms': 0, 'seek_seq': 2, 'paused': False})
-                    self.assertEqual(ws.receive_json()['seek_seq'], 2)
-                    packet = ws.receive_json()
-                    self.assertEqual(packet['frame_id'], 3)
-                    self.assertEqual(packet['media_frame_index'], 0)
-                    ws.send_json({'type': 'stop'})
-                    self.assertEqual(ws.receive_json()['reason'], 'stopped')
+                try:
+                    with client.websocket_connect(f'/api/v1/tasks/{task.id}/stream') as ws:
+                        old = frame_packet(ws)
+                        ws.send_json({'type': 'seek', 'position_ms': 100, 'seek_seq': 1, 'paused': False})
+                        self.assertEqual(ws.receive_json()['type'], 'seeked')
+                        packet = frame_packet(ws)
+                        self.assertEqual(packet['seek_seq'], 1)
+                        ws.send_json({'type': 'ack', 'frame_id': old['frame_id'], 'seek_seq': 0})
+                        ws.send_json({'type': 'ack', 'frame_id': packet['frame_id'], 'seek_seq': 1})
+                        advanced = frame_packet(ws)
+                        self.assertGreater(advanced['frame_id'], packet['frame_id'])
+                        self.assertEqual(advanced['seek_seq'], 1)
+                        ws.send_json({'type': 'seek', 'position_ms': 0, 'seek_seq': 2, 'paused': False})
+                        self.assertEqual(ws.receive_json()['seek_seq'], 2)
+                        packet = frame_packet(ws)
+                        self.assertEqual(packet['seek_seq'], 2)
+                        self.assertGreater(packet['frame_id'], advanced['frame_id'])
+                        ws.send_json({'type': 'stop'})
+                        self.assertEqual(completed_packet(ws)['reason'], 'stopped')
+                finally:
+                    manager.shutdown()
 
     def test_loop_after_custom_start_goes_back_to_beginning(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:

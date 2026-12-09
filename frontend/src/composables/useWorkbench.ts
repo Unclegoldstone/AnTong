@@ -1,8 +1,10 @@
+import { readBackendConnection, connectionStorageKey } from '../backendConnection'
+import { restoreServerTask } from '../backgroundTasks'
 import { serializeInputs } from '../inputPersistence'
 import { refreshSnapshots } from '../snapshots'
 import { computed, nextTick, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import type { Box, FramePacket, Increment, Mode, Settings, Source, TaskState } from '../types'
-import { api } from '../api'
+import { api, ApiError } from '../api'
 import { defaultSpeakerSettings } from '../speakers'
 import { LocalCapture, localDevices, cameraError } from '../localCamera'
 import { demoIncrements, demoSources, tickDemo } from '../demo'
@@ -11,8 +13,10 @@ import { emptyStats, isVideo, validateSettings, normalizeSettings, normalizeDisp
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 
 export function useWorkbench() {
-  const mode = ref<Mode>(import.meta.env.VITE_DATA_MODE === 'mock' ? 'mock' : 'api')
-  const baseUrl = ref(import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000')
+  let connection: ReturnType<typeof readBackendConnection> = null
+  try { connection = readBackendConnection(localStorage) } catch { /* 浏览器存储不可用时沿用部署配置。 */ }
+  const mode = ref<Mode>(connection?.mode || (import.meta.env.VITE_DATA_MODE === 'mock' ? 'mock' : 'api'))
+  const baseUrl = ref(connection?.baseUrl || import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000')
   const cameras = ref<Source[]>([])  // 可用设备目录，不等同于输入源实例。
   const inputs = ref<Source[]>([])
   const previewEnabled = ref(true)
@@ -94,28 +98,45 @@ export function useWorkbench() {
   const persistenceStatus = ref('正在加载输入源配置')
   let configurationLoaded = false
   let persistenceTimer: ReturnType<typeof setTimeout> | undefined
-  let persistenceQueue = Promise.resolve()
+  let persistenceQueue: Promise<boolean> = Promise.resolve(true)
   let persistedPayload = ''
   function inputPayload() { return JSON.stringify(serializeInputs(inputs.value, tasks)) }
-  function queuePersistence(payload: string) {
-    if (!configurationLoaded || mode.value !== 'api' || payload === persistedPayload) return
+  function queuePersistence(payload: string): Promise<boolean> {
+    if (mode.value !== 'api') return Promise.resolve(true)
+    if (!configurationLoaded) {
+      persistenceStatus.value = '输入源配置尚未加载成功，请先重新连接后端再保存'
+      notify(persistenceStatus.value)
+      return Promise.resolve(false)
+    }
     const backend = baseUrl.value
     const epoch = generation
     persistenceStatus.value = '正在保存输入源配置'
     persistenceQueue = persistenceQueue.then(async () => {
-      if (epoch !== generation) return
+      if (epoch !== generation) return false
+      // Compare after preceding writes finish, so reverting an edit also saves.
+      if (payload === persistedPayload) {
+        persistenceStatus.value = '输入源配置已保存'
+        return true
+      }
       try {
         await api.saveInputConfiguration(backend, JSON.parse(payload))
-        if (epoch === generation) { persistedPayload = payload; persistenceStatus.value = '输入源配置已保存' }
+        if (epoch !== generation) return false
+        persistedPayload = payload
+        persistenceStatus.value = '输入源配置已保存'
+        return true
       } catch {
-        if (epoch === generation) { persistenceStatus.value = '输入源配置保存失败，请检查后端连接后重试'; notify(persistenceStatus.value) }
+        if (epoch === generation) {
+          persistenceStatus.value = '输入源配置保存失败，请检查后端连接与目录权限，点击保存重试'
+          notify(persistenceStatus.value)
+        }
+        return false
       }
     })
-  }
-  function persistNow() {
-    clearTimeout(persistenceTimer)
-    queuePersistence(inputPayload())
     return persistenceQueue
+  }
+  function persistNow(): Promise<boolean> {
+    clearTimeout(persistenceTimer)
+    return queuePersistence(inputPayload())
   }
 
 
@@ -129,6 +150,79 @@ export function useWorkbench() {
   let generation = 0
   const sockets = new Map<string, WebSocket>()
   const pendingAcks = new Map<string, () => void>()
+  const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  let synchronizingTasks = false
+  let lastTaskSync = 0
+
+  function clearReconnect(id: string) {
+    clearTimeout(reconnectTimers.get(id))
+    reconnectTimers.delete(id)
+  }
+
+  function missingBackendTask(task: TaskState) {
+    task.status = 'error'
+    task.error = '后端中已无此任务，可能服务已重启，请重新开始分析'
+    task.streamConnected = false
+    task.playbackPaused = false
+  }
+
+  function reconnectStream(id: string, task: TaskState) {
+    if (disposed || reconnectTimers.has(id) || !task.background || task.status !== 'running') return
+    const epoch = generation
+    const taskId = task.taskId!
+    reconnectTimers.set(id, setTimeout(async () => {
+      reconnectTimers.delete(id)
+      try {
+        const snapshot = await api.result(baseUrl.value, taskId)
+        if (disposed || epoch !== generation || task.taskId !== taskId) return
+        const input = inputs.value.find(s => s.id === id)
+        if (!input) return
+        restoreServerTask(task, input, snapshot)
+        if (task.status === 'running') attachStream(id, task)
+      } catch (error) {
+        if (disposed || epoch !== generation || task.taskId !== taskId) return
+        if (error instanceof ApiError && error.status === 404) missingBackendTask(task)
+        else { task.error = '结果连接中断，正在重连；后台任务状态待确认'; reconnectStream(id, task) }
+      }
+    }, 1500))
+  }
+
+  async function syncServerTasks() {
+    if (synchronizingTasks || mode.value !== 'api' || !configurationLoaded || disposed) return
+    synchronizingTasks = true
+    const epoch = generation
+    try {
+      const { items } = await api.tasks(baseUrl.value)
+      if (disposed || epoch !== generation) return
+      const running = new Set(items.map(item => item.id))
+      for (const snapshot of items) {
+        if (!snapshot.background) continue
+        const input = inputs.value.find(s => s.id === snapshot.input_id)
+        if (!input) continue
+        ensureTask(input)
+        const task = tasks[input.id]!
+        const socket = sockets.get(input.id)
+        if (task.taskId !== snapshot.id || !socket || socket.readyState === WebSocket.CLOSED) {
+          restoreServerTask(task, input, snapshot)
+          attachStream(input.id, task)
+        } else if (task.status === 'stopping') {
+          restoreServerTask(task, input, snapshot)
+        }
+      }
+      for (const input of inputs.value) {
+        const task = tasks[input.id]
+        if (!task?.background || !task.taskId || !['running', 'stopping'].includes(task.status) || running.has(task.taskId)) continue
+        try {
+          const snapshot = await api.result(baseUrl.value, task.taskId)
+          if (disposed || epoch !== generation) return
+          restoreServerTask(task, input, snapshot)
+          if (task.status !== 'running') { clearReconnect(input.id); sockets.get(input.id)?.close() }
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 404) missingBackendTask(task)
+        }
+      }
+    } finally { synchronizingTasks = false }
+  }
   const source = computed(() => inputs.value.find(s => s.id === selectedId.value))
   const current = computed(() => tasks[selectedId.value])
   const runningCount = computed(() => Object.values(tasks).filter(t => ['running', 'starting', 'stopping'].includes(t.status)).length)
@@ -140,7 +234,8 @@ export function useWorkbench() {
     persistenceStatus.value = '输入源配置有更改，正在保存'
     clearTimeout(persistenceTimer)
     persistenceTimer = setTimeout(() => queuePersistence(payload), 400)
-  })
+  })
+
 
   function notify(message: string) {
     toast.value = message
@@ -237,6 +332,7 @@ export function useWorkbench() {
         ensureTask(s)
         if (!tasks[s.id]!.draft.incrementId && increments.value.some(m => m.available)) { const id = increments.value.find(m => m.available)!.id; tasks[s.id]!.draft.incrementId = id; tasks[s.id]!.settings.incrementId = id; s.incrementIds = [id] }
       }
+      if (mode.value === 'api') await syncServerTasks()
       if (!source.value) {
         const first = inputs.value[0]
         if (first) select(first)
@@ -269,6 +365,8 @@ export function useWorkbench() {
     for (const key of Object.keys(tasks)) delete tasks[key]
     selectedId.value = ''
     await refresh()
+    // Keep the explicitly selected endpoint even while its service is offline.
+    try { localStorage.setItem(connectionStorageKey, JSON.stringify({ mode: mode.value, baseUrl: baseUrl.value })) } catch { /* 无存储时当前页面仍可使用。 */ }
   }
 
   function addFiles(fileList: FileList | File[], createInputs = true): Source[] {
@@ -467,16 +565,22 @@ export function useWorkbench() {
     task.status = 'starting'
     try {
       if (mode.value === 'api') {
+        if (!(await persistNow())) throw Error('输入源尚未保存，任务未启动，请检查后端连接后重试')
         if (s.deviceId) await captureFor(s)
         const algorithms = s.incrementIds!.map(id => ({ ...(task.algorithmDrafts?.[id] || normalizeSettings({ ...task.settings, incrementId: id })), roi: s.roi }))
         for (const config of algorithms) {
           const issue = validateSettings(config, increments.value.find(m => m.id === config.incrementId)?.requiresRegion)
           if (issue) throw Error(issue)
         }
-        task.taskId = (await api.start(baseUrl.value, s, task.settings, algorithms, task.startPosition || 0)).id
+        task.background = !s.deviceId
+        task.streamConnected = false
+        const submitted = await api.start(baseUrl.value, s, task.settings, algorithms, task.startPosition || 0)
+        task.taskId = submitted.id
+        task.background = submitted.background ?? !s.deviceId
+        if (submitted.task) restoreServerTask(task, s, submitted.task, true)
         attachStream(s.id, task)
       }
-      task.status = 'running'
+      if (task.status === 'starting') task.status = 'running'
       notify(mode.value === 'mock' ? '演示任务已启动：统计为模拟数据，不分析视频内容' : '分析任务已提交')
     } catch (error) {
       task.status = 'error'
@@ -485,6 +589,10 @@ export function useWorkbench() {
   }
 
   function attachStream(sourceId: string, task: TaskState) {
+    if (disposed || !task.taskId) return
+    const existing = sockets.get(sourceId)
+    if (existing && (existing.readyState === WebSocket.CONNECTING || existing.readyState === WebSocket.OPEN)) return
+    clearReconnect(sourceId)
     const socket = new WebSocket(api.streamUrl(baseUrl.value, task.taskId!))
     sockets.set(sourceId, socket)
     const local = inputs.value.find(s => s.id === sourceId && s.deviceId)
@@ -506,13 +614,29 @@ export function useWorkbench() {
         task.status = 'error'; task.error = cameraError(error); socket.close()
       } finally { sending = false }
     }
-    if (local) socket.onopen = () => { void sendCameraFrame() }
+    socket.onopen = () => {
+      if (sockets.get(sourceId) !== socket) return
+      task.streamConnected = true
+      task.error = undefined
+      if (local) void sendCameraFrame()
+    }
     socket.onmessage = async event => {
       if (sockets.get(sourceId) !== socket) return
       try {
         const packet = JSON.parse(event.data)
+        if (packet.type === 'task') {
+          const input = inputs.value.find(s => s.id === sourceId)
+          if (input && packet.task?.id === task.taskId) restoreServerTask(task, input, packet.task, true)
+          return
+        }
+        if (packet.type === 'viewer_error') {
+          task.error = packet.error || '结果连接异常，正在重连'
+          socket.close()
+          return
+        }
         if (packet.type === 'seeked') {
-          if (packet.task_id !== task.taskId || packet.seek_seq !== task.seekSerial) return
+          if (packet.task_id !== task.taskId || packet.seek_seq < (task.seekSerial || 0)) return
+          task.seekSerial = packet.seek_seq
           if (packet.alarm_records) task.alarmRecords = packet.alarm_records
           task.seeking = false
           task.awaitingResume = !!packet.paused
@@ -526,6 +650,8 @@ export function useWorkbench() {
         }
         if (packet.type !== 'frame') {
           if (packet.id && packet.id !== task.taskId) return
+          const input = inputs.value.find(s => s.id === sourceId)
+          if (packet.background && input && packet.settings) restoreServerTask(task, input, packet)
           if (packet.alarm_records) task.alarmRecords = packet.alarm_records
           if (packet.outputs) task.outputs = Object.fromEntries(packet.outputs.map((o: import('../types').IncrementOutput) => [o.increment_id, o]))
           task.status = packet.type === 'error' ? 'error' : 'finished'
@@ -542,7 +668,8 @@ export function useWorkbench() {
           return
         }
         const data = packet as FramePacket
-        if (data.task_id !== task.taskId || (data.seek_seq || 0) !== (task.seekSerial || 0)) return
+        if (data.task_id !== task.taskId || (data.seek_seq || 0) < (task.seekSerial || 0)) return
+        task.seekSerial = data.seek_seq || 0
         if (data.output.frame_id !== data.frame_id) throw Error('推理帧编号不匹配')
         const imageUrl = `data:${data.image_mime};base64,${data.image_base64}`
         // 先解码，再原子更新画面、标记和统计；最后才确认下一帧。
@@ -591,18 +718,24 @@ export function useWorkbench() {
         else acknowledge()
       } catch (error) {
         task.error = error instanceof Error ? error.message : '处理帧失败'
-        task.status = 'error'
+        if (!task.background) task.status = 'error'
         socket.close()
       }
     }
-    socket.onerror = () => { if (sockets.get(sourceId) === socket) task.error = '推理结果流连接失败，请检查后端服务' }
+    socket.onerror = () => { if (sockets.get(sourceId) === socket) { task.streamConnected = false; task.error = task.background ? '结果连接中断，正在重连；后台任务状态待确认' : '推理结果流连接失败，请检查后端服务' } }
     socket.onclose = () => {
       if (sockets.get(sourceId) !== socket) return
       sockets.delete(sourceId)
       pendingAcks.delete(sourceId)
+      task.streamConnected = false
       if (task.status === 'running') {
-        task.status = 'error'
-        task.error = task.error || '推理结果流意外断开，请重新启动任务'
+        if (task.background) {
+          task.error = '结果连接中断，正在重连；后台任务状态待确认'
+          reconnectStream(sourceId, task)
+        } else {
+          task.status = 'error'
+          task.error = task.error || '本机摄像头连接已断开，请重新启动任务'
+        }
       }
       releaseUnused()
     }
@@ -639,6 +772,12 @@ export function useWorkbench() {
   function toggleProcessingPlayback() {
     const task = current.value
     if (!task || task.status !== 'running' || task.seeking) return
+    const input = source.value
+    if (mode.value === 'api' && input?.kind === 'file') {
+      const socket = sockets.get(input.id)
+      if (socket?.readyState !== WebSocket.OPEN) return notify('结果连接尚未恢复，请稍后再操作')
+      socket.send(JSON.stringify({ type: task.playbackPaused ? 'resume' : 'pause', seek_seq: task.seekSerial || 0 }))
+    }
     task.playbackPaused = !task.playbackPaused
     if (!task.playbackPaused) {
       const acknowledge = pendingAcks.get(selectedId.value)
@@ -656,6 +795,7 @@ export function useWorkbench() {
     const task = tasks[id]
     if (!task || task.status !== 'running') return
     task.status = 'stopping'
+    clearReconnect(id)
     try {
       if (mode.value === 'api' && task.taskId) {
         const socket = sockets.get(id)
@@ -664,6 +804,7 @@ export function useWorkbench() {
         if (!result.ok) throw new Error('后端未确认停止，请重试')
       }
       task.status = 'finished'
+      sockets.get(id)?.close()
       task.playbackPaused = false
       task.seeking = false
       task.awaitingResume = false
@@ -671,8 +812,8 @@ export function useWorkbench() {
       releaseUnused()
       notify('分析已停止，统计结果已保留')
     } catch (error) {
-      task.status = 'running'
-      notify(error instanceof Error ? error.message : '停止失败，请重试')
+      task.status = task.background ? 'stopping' : 'running'
+      notify(task.background ? '停止状态尚未确认，正在查询后端；请勿重复启动任务' : error instanceof Error ? error.message : '停止失败，请重试')
     }
   }
 
@@ -682,6 +823,10 @@ export function useWorkbench() {
     polling = true
     const epoch = generation
     try {
+      if (mode.value === 'api' && Date.now() - lastTaskSync >= 3000) {
+        lastTaskSync = Date.now()
+        try { await syncServerTasks() } catch { /* 断线期间保留已知任务，下次同步重试。 */ }
+      }
       await Promise.all(Object.entries(tasks).map(async ([id, task]) => {
         if (task.videoExport?.id && exportBusy(task)) {
           try {
@@ -691,7 +836,7 @@ export function useWorkbench() {
         }
         if (task.status !== 'running') return
         if (mode.value === 'mock') tickDemo(task, inputs.value.find(input => input.id === id)?.kind === 'camera')
-        // 真实模式由带帧确认的 WebSocket 驱动，不轮询旧统计。
+        // 后台推理独立运行；WebSocket只订阅最新结果，轮询负责发现和恢复任务。
       }))
     } finally { polling = false }
   }, 1000)
@@ -706,6 +851,8 @@ export function useWorkbench() {
     void persistNow()
     clearInterval(timer)
     clearTimeout(toastTimer)
+    for (const timer of reconnectTimers.values()) clearTimeout(timer)
+    reconnectTimers.clear()
     for (const socket of sockets.values()) socket.close()
     for (const file of files.value) if (file.url) URL.revokeObjectURL(file.url)
   })

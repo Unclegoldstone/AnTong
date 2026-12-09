@@ -15,3 +15,10 @@ test('确认记录去重并保留跨片段同类别告警',()=>{
   assert.equal(records[1]!.segment_index,2)
   assert.equal(appendAlarms(records,[]),records)
 })
+
+test('长期运行只缓存最近500条告警，完整历史由后端文件导出',()=>{
+  const records=appendAlarms([],Array.from({length:600},(_,i)=>({...record,id:'alarm-'+i})))
+  assert.equal(records.length,500)
+  assert.equal(records[0]!.id,'alarm-100')
+  assert.equal(records[499]!.id,'alarm-599')
+})

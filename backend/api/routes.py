@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import cv2
 from fastapi import APIRouter, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
 from common.config import DATA, INCREMENT, ORIGINS, UPLOAD_LIMIT
 from common.schemas import TaskRequest, VideoExportRequest
 from runtime.manager import manager
@@ -91,12 +92,18 @@ async def upload(file: UploadFile):
 @router.post("/api/v1/tasks")
 def create_task(request: TaskRequest):
     try:
-        task = manager.create(request)
-        return {"id": task.id, "stream_url": f"/api/v1/tasks/{task.id}/stream"}
+        task = manager.start(manager.create(request))
+        return {"id": task.id, "stream_url": f"/api/v1/tasks/{task.id}/stream",
+                "background": task.background, "task": task.snapshot()}
     except (KeyError, FileNotFoundError):
         raise HTTPException(404, "上传的视频不存在")
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+
+
+@router.get('/api/v1/tasks')
+def list_tasks(active_only: bool = True):
+    return {'items': manager.list_tasks(active_only)}
 
 
 def get_task(task_id):
@@ -111,13 +118,103 @@ def result(task_id: str):
     return get_task(task_id).snapshot()
 
 
+@router.get('/api/v1/tasks/{task_id}/alarms')
+def alarm_history(task_id: str):
+    task = get_task(task_id)
+    path = manager.data / 'results' / task.id / 'alarms.jsonl'
+    # The writer closes/flushed its batch while holding task.lock. Capture a
+    # complete prefix, then release the lock before sending anything slowly.
+    with task.lock:
+        try:
+            length = path.stat().st_size
+        except FileNotFoundError:
+            raise HTTPException(404, '当前任务尚无告警历史')
+        if not length:
+            raise HTTPException(404, '当前任务尚无告警历史')
+
+    def chunks():
+        with path.open('rb') as source:
+            remaining = length
+            while remaining:
+                block = source.read(min(65536, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                yield block
+
+    return StreamingResponse(chunks(), media_type='application/x-ndjson', headers={
+        'Content-Disposition': f'attachment; filename="{task.id}-alarms.jsonl"',
+        'Content-Length': str(length),
+    })
+
+
 @router.post("/api/v1/tasks/{task_id}/stop")
 def stop(task_id: str):
     task = get_task(task_id)
-    task.stop.set()
-    if not task.attached:
-        manager.finish(task, "stopped")
-    return {"ok": True}
+    snapshot = manager.stop_task(task)
+    return {"ok": True, **snapshot}
+
+
+async def observe_background(websocket, task):
+    """A subscription has at most one frame in flight; producers never wait."""
+    await websocket.accept()
+    sent_serial = -1
+    sent_frame = None
+    in_flight = False
+    try:
+        await websocket.send_json({'type': 'task', 'task': task.snapshot()})
+        while True:
+            with task.lock:
+                serial = task.packet_serial
+                packet = task.latest_packet
+                status = task.status
+            if not in_flight and packet is not None and serial != sent_serial:
+                await websocket.send_json(packet)
+                sent_serial = serial
+                sent_frame = (packet['frame_id'], packet.get('seek_seq', 0))
+                in_flight = True
+            if status != 'running':
+                await websocket.send_json({'type': 'error' if status == 'error' else 'complete', **task.snapshot()})
+                break
+            try:
+                control = await asyncio.wait_for(websocket.receive_json(), timeout=.04)
+            except asyncio.TimeoutError:
+                continue
+            kind = control.get('type')
+            if kind == 'ack':
+                if sent_frame == (control.get('frame_id'), control.get('seek_seq', 0)):
+                    in_flight = False
+            elif kind == 'stop':
+                await asyncio.to_thread(manager.stop_task, task)
+            elif kind == 'seek':
+                if type(control.get('paused', False)) is not bool:
+                    raise ValueError('暂停状态无效')
+                response = await asyncio.to_thread(manager.seek, task, control.get('position_ms'),
+                                                  control.get('seek_seq'), control.get('paused', False))
+                response['paused'] = task.paused
+                await websocket.send_json(response)
+                in_flight = False
+                sent_serial = -1
+            elif kind in {'pause', 'resume'}:
+                snapshot = await asyncio.to_thread(manager.set_paused, task, kind == 'pause')
+                await websocket.send_json({'type': 'task', 'task': snapshot})
+                if kind == 'resume':
+                    in_flight = False
+            else:
+                raise ValueError('视频控制指令无效')
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        # A failed viewer/control message never owns the producer lifecycle.
+        try:
+            await websocket.send_json({'type': 'viewer_error', 'error': '结果连接异常，请重新连接；后台任务继续运行'})
+        except Exception:
+            pass
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 
 @router.websocket("/api/v1/tasks/{task_id}/stream")
@@ -130,6 +227,10 @@ async def stream(websocket: WebSocket, task_id: str):
         task = manager.get(task_id)
     except KeyError:
         await websocket.close(code=1008, reason="任务不存在")
+        return
+    if task.background:
+        manager.start(task)
+        await observe_background(websocket, task)
         return
     with task.lock:
         if task.attached or task.status != "running":

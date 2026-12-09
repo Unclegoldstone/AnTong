@@ -1,3 +1,4 @@
+from task_test_support import ppe_registry
 import base64
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ def image():
 class CameraTests(unittest.TestCase):
     def test_camera_websocket_and_stop(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
-            manager = TaskManager(tmp)
+            manager = TaskManager(tmp, ppe_registry())
             with patch('api.routes.manager', manager), TestClient(app) as client:
                 response = client.post('/api/v1/tasks', json={
                     'source_id': 'local-test', 'source_type': 'camera',
@@ -47,7 +48,7 @@ class CameraTests(unittest.TestCase):
 
     def test_camera_bad_frames_and_source(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
-            manager = TaskManager(tmp)
+            manager = TaskManager(tmp, ppe_registry())
             with self.assertRaises(ValueError):
                 manager.create(TaskRequest(source_id='rtsp://unknown', source_type='camera', settings={'incrementId': 'increment_001_ppe', 'snapshotInterval': 0}))
             task = manager.create(TaskRequest(source_id='local-test', source_type='camera', settings={'incrementId': 'increment_001_ppe', 'snapshotInterval': 0}))
@@ -63,7 +64,7 @@ class CameraTests(unittest.TestCase):
 
     def test_camera_disconnect_closes_session(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
-            manager = TaskManager(tmp)
+            manager = TaskManager(tmp, ppe_registry())
             with patch('api.routes.manager', manager), TestClient(app) as client:
                 task = manager.create(TaskRequest(source_id='local-test', source_type='camera', settings={'incrementId': 'increment_001_ppe', 'snapshotInterval': 0}))
                 with client.websocket_connect(f'/api/v1/tasks/{task.id}/stream') as ws:

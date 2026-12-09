@@ -122,7 +122,7 @@ export function alarmTime(record: AlarmRecord): string {
   return '时间未提供'
 }
 export function appendAlarms(existing: AlarmRecord[] = [], added: AlarmRecord[] = []): AlarmRecord[] {
-  if (!added.length) return existing
+  if (!added.length) return existing.length > 500 ? existing.slice(-500) : existing
   const ids = new Set(existing.map(a => a.id))
-  return [...existing, ...added.filter(a => { if (ids.has(a.id)) return false; ids.add(a.id); return true })]
+  return [...existing, ...added.filter(a => { if (ids.has(a.id)) return false; ids.add(a.id); return true })].slice(-500)
 }

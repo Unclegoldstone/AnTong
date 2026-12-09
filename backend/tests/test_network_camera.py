@@ -1,3 +1,4 @@
+from task_test_support import ppe_registry, frame_packet, completed_packet
 import json
 import tempfile
 import threading
@@ -29,7 +30,7 @@ class NetworkTests(unittest.TestCase):
             root=Path(tmp)
             url='rtsp://admin:secret@example.com:554/Streaming/Channels/102'
             (root/'cameras.json').write_text(json.dumps([dict(id='net-1',stream_url=url,name='Test')]),encoding='utf-8')
-            manager=TaskManager(root)
+            manager=TaskManager(root, ppe_registry())
             with patch('api.routes.manager',manager), patch('api.routes.DATA',root), patch('runtime.manager.NetworkCamera',FakeCamera), TestClient(app) as client:
                 listing=client.get('/api/v1/cameras')
                 self.assertNotIn('secret',listing.text)
@@ -37,32 +38,36 @@ class NetworkTests(unittest.TestCase):
                 result=client.post('/api/v1/tasks',json=dict(source_id='net-1',source_type='camera',record_violations=False,settings=dict(incrementId='increment_001_ppe',snapshotInterval=0)))
                 self.assertEqual(result.status_code,200,result.text)
                 tid=result.json()['id']
+                self.addCleanup(manager.shutdown)
                 with client.websocket_connect(f'/api/v1/tasks/{tid}/stream') as ws:
+                    previous = -1
                     for i in range(2):
-                        packet=ws.receive_json()
+                        packet=frame_packet(ws)
                         self.assertEqual(packet['type'],'frame',packet)
-                        self.assertEqual(packet['frame_id'],i)
+                        self.assertGreater(packet['frame_id'], previous)
+                        previous = packet['frame_id']
                         self.assertEqual(packet['total_frames'],0)
-                        ws.send_json(dict(type='ack',frame_id=i,seek_seq=0)) if i==0 else None
+                        ws.send_json(dict(type='ack',frame_id=packet['frame_id'],seek_seq=packet.get('seek_seq',0))) if i==0 else None
                     ws.send_json(dict(type='stop'))
-                    done=ws.receive_json()
+                    done=completed_packet(ws)
                     self.assertEqual(done['reason'],'stopped')
                 self.assertTrue(FakeCamera.instances[-1].released)
                 self.assertNotIn('secret',json.dumps(manager.get(tid).snapshot()))
 
     def test_direct_url_without_config(self):
         with tempfile.TemporaryDirectory() as tmp:
-            manager=TaskManager(Path(tmp))
+            manager=TaskManager(Path(tmp), ppe_registry())
             with patch('api.routes.manager',manager), patch('runtime.manager.NetworkCamera',FakeCamera), TestClient(app) as client:
                 result=client.post('/api/v1/tasks',json=dict(source_id='network-direct',source_type='camera',stream_url='rtsp://admin:secret@example.com:554/Streaming/Channels/102',record_violations=False,settings=dict(incrementId='increment_001_ppe',snapshotInterval=0)))
                 self.assertEqual(result.status_code,200,result.text)
                 tid=result.json()['id']
+                self.addCleanup(manager.shutdown)
                 self.assertNotIn('secret',manager.get(tid).request.model_dump_json())
                 with client.websocket_connect(f'/api/v1/tasks/{tid}/stream') as ws:
-                    packet=ws.receive_json()
+                    packet=frame_packet(ws)
                     self.assertEqual(packet['type'],'frame',packet)
                     ws.send_json(dict(type='stop'))
-                    self.assertEqual(ws.receive_json()['reason'],'stopped')
+                    self.assertEqual(completed_packet(ws)['reason'],'stopped')
                 self.assertTrue(FakeCamera.instances[-1].released)
 
     def test_config_rejects_unknown_and_private_protocol(self):

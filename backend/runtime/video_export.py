@@ -192,7 +192,7 @@ class VideoExporter:
                 raise ValueError('输出路径超出 outputs 目录')
             # 永远处理完整视频一次；与实时预览使用不同会话，不影响其统计或进度。
             task_request = TaskRequest.model_validate(request.model_dump(exclude={'display','overlay'}))
-            task = self.manager.create(task_request)
+            task = self.manager.create(task_request, purpose='export')
             task.force_snapshot = True  # 连续视频导出逐帧独立检测，预览间隔不制造旧框。
             job = ExportJob(task, request.model_copy(deep=True), target)
             self.jobs[job.id] = job

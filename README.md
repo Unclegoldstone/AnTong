@@ -1,37 +1,56 @@
 # 安瞳 AnTong
 
-白色/深红色三栏视频分析工作台，按开源模型逐步集成增量。
+面向施工现场的视频安全分析平台，采用 Vue 3、FastAPI 与 YOLO，支持 RTSP 摄像头和本地视频输入。
 
-## 已接入
+## 检测增量
 
-增量 1：工地 PPE 检测，真实 `best.pt` 权重。当前输出安全帽、反光衣、人员等 5 类的统计量与视频标记。
+- 增量1：人数、安全帽与安全服检测。
+- 增量2：明火与烟雾检测及时间确认。
+- 增量3：多边形危险区域入侵检测。
 
-## 本机启动
+各输入源独立选择增量和参数，进程内共享模型。违规记录支持保存原图、检测信息和人工审阅。
 
-在两个终端分别运行：
+## 启动
+
+使用已安装依赖和模型权重的 AnTong Python 环境。详细依赖及接口见 [后端说明](backend/README.md)。
 
 ```powershell
-cd D:\Projects\AnTong
-.\scripts\Start-Backend.ps1
+conda activate AnTong
+cd backend
+python main.py
 ```
+
+另一个终端启动前端：
 
 ```powershell
-cd D:\Projects\AnTong
-.\scripts\Start-Frontend.ps1
+cd frontend
+npm ci --include=dev
+npm run dev
 ```
 
-浏览器打开 http://127.0.0.1:5173 。前端默认连接 http://127.0.0.1:8000 。
+默认前端 http://127.0.0.1:5173，后端 http://127.0.0.1:8000。现场服务器不构建前端时，可单独复制构建后的 frontend/dist 并提供静态服务。
 
-1. 选择本地视频文件或文件夹。
-2. 在设置中选择“增量 1 · 工地 PPE 检测”。
-3. 点击“开始分析”。
-4. 查看真实处理帧、标记与当前帧各类别数量。
-5. 等待“已完整处理 N / N 帧”，表示录像分析完成。
+## 后端持续检测
 
-离线逐帧不跳帧；播放上限只是显示速率上限，处理较慢时实际播放较慢。前端暂停会通过背压暂停下一帧；停止则结束任务。
+RTSP 与服务端视频文件的分析独立于浏览器：关闭或刷新前端后仍继续检测、保存证据。页面重新打开后，按输入源 ID 恢复已有任务和结果订阅，不会重复启动。需要停止时使用“停止分析”。
 
-## 边界
+后端必须持续运行且使用单 worker。后端进程退出或服务器重启后，任务不自动恢复；RTSP 断流需处理故障后重新开始。浏览器本机摄像头仍依赖前端采集，不能在关闭页面后继续检测。
 
-本次支持本地录像完整推理。摄像头清单默认空，不伪造设备；摄像头执行、跟踪去重、业务告警、结果录像导出尚未实现。当前数量为检测框数，不能理解为累计唯一人数。
+详见 [后端独立分析与验收](docs/background-analysis.md)。
 
-集成副本不包含上游训练数据、示例媒体或历史输出。原始开源目录保持完整，权重和来源清单在对应增量内。详见 backend/README.md、frontend/README.md。
+## 配置与数据
+
+- backend/data/input_sources.json：自动保存输入源、RTSP URL 和增量参数，页面打开时加载。
+- backend/data/settings.json：全局设置，右上角齿轮可修改违规记录保存位置。
+- outputs/bads：默认违规证据目录；可在全局设置修改。
+- backend/data/results：任务摘要及完整确认告警历史。
+
+数据目录可通过 ANTONG_DATA_DIR 指定。真实运行配置、设备凭据、日志和输出已加入忽略规则；.env.example 与 cameras.example.json 保留为示例，模型权重位于各增量的 weights 目录。
+
+## 其他说明
+
+- [RTSP 摄像头接入](docs/rtsp-camera.md)
+- [全局设置与输入源保存](docs/global-settings.md)
+- [违规记录与审阅](docs/violation-records.md)
+
+各模型来源与许可见对应增量的 README、weights/manifest.json 及 upstream 文件。

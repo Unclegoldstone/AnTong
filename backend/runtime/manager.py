@@ -1,5 +1,6 @@
-"""逐帧推理；WebSocket 确认形成背压，不积压图片、不跳过离线帧。"""
+"""后端独立分析；WebSocket 仅订阅最新结果，不决定分析任务生命周期。"""
 import base64
+from collections import deque
 import json
 import math
 import numpy as np
@@ -19,8 +20,12 @@ from runtime.services import default_registry
 from runtime.network_camera import NetworkCamera, camera_config
 
 
+RECENT_ALARM_LIMIT = 500
+ALARM_DEDUP_LIMIT = 4096
+
+
 class Task:
-    def __init__(self, request: TaskRequest, source: Path, metadata: dict):
+    def __init__(self, request: TaskRequest, source: Path, metadata: dict, purpose="analysis"):
         self.id = uuid4().hex
         self.request = request
         self.source = source
@@ -30,6 +35,15 @@ class Task:
         self.stop = threading.Event()
         self.status = "running"
         self.attached = False
+        self.purpose = purpose
+        self.background = purpose == 'analysis' and not (request.source_type == 'camera' and request.source_id.startswith('local-'))
+        self.paused = False
+        self.step_once = False
+        self.worker = None
+        self.done = threading.Event()
+        self.wake = threading.Event()
+        self.latest_packet = None
+        self.packet_serial = 0
         self.force_snapshot = False
         self.model_versions = {}
         self.violation_records = 0
@@ -43,6 +57,7 @@ class Task:
         self.reason = None
         self.alarm_records = []
         self.alarm_ids = set()
+        self.alarm_id_order = deque()
         self.alarm_counts = {"fire": 0, "smoke": 0}
         self.sessions = {}
         self.outputs = {}
@@ -87,6 +102,9 @@ class Task:
                     "segment_start_ms": self.segment_start_ms, "seek_seq": self.seek_seq,
                     "media_frame_index": self.media_frame_index, "media_timestamp_ms": self.media_timestamp_ms,
                     "input_id": self.request.input_id, "loop": self.request.loop,
+                    "source_type": self.request.source_type, "source_id": self.request.source_id,
+                    "background": self.background, "paused": self.paused, "purpose": self.purpose,
+                    "stop_requested": self.stop.is_set(),
                     "alarm_records": list(self.alarm_records), "alarm_counts": dict(self.alarm_counts),
                     "algorithms": [s.model_dump(mode="json") for s in self.request.selected_algorithms()],
                     "error": self.error, "reason": self.reason, "settings": self.request.settings.model_dump(mode="json")}
@@ -116,7 +134,12 @@ class TaskManager:
         meta = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
         return folder / meta["stored_name"], meta
 
-    def create(self, request):
+    def create(self, request, purpose='analysis'):
+        if purpose == 'analysis' and request.input_id:
+            with self.lock:
+                existing = self._running_input(request.input_id)
+                if existing is not None:
+                    return existing
         for config in request.selected_algorithms():
             self.registry.get(config.incrementId)
             if config.incrementId == 'increment_003_danger_area' and not config.dangerArea.regions:
@@ -134,12 +157,17 @@ class TaskManager:
                 raise ValueError("视频文件不存在")
         if request.source_type == "file":
             self.validate_position(metadata, request.start_position_ms)
-        task = Task(request, path, metadata)
+        task = Task(request, path, metadata, purpose)
         request.speaker.enabled = False  # 暂停播报，兼容旧客户端和已保存配置。
         self.speakers.validate(request.speaker)
         task.speaker_service = self.speakers
         task.model_versions = {c.incrementId:self.registry.get(c.incrementId).descriptor.get("version") for c in request.selected_algorithms()}
         with self.lock:
+            # Recheck under the insertion lock for simultaneous Start requests.
+            if purpose == 'analysis' and request.input_id:
+                existing = self._running_input(request.input_id)
+                if existing is not None:
+                    return existing
             active = [t for t in self.tasks.values() if t.status == "running"]
             if len(active) >= 4:
                 raise ValueError("本机最多允许 4 个同时运行的任务，请先停止其他任务")
@@ -150,25 +178,125 @@ class TaskManager:
         with self.lock:
             return self.tasks[task_id]
 
+    def _running_input(self, input_id):
+        return next((task for task in self.tasks.values()
+                     if task.purpose == 'analysis' and task.status == 'running'
+                     and task.request.input_id == input_id), None)
+
+    def list_tasks(self, active_only=True):
+        with self.lock:
+            tasks = [task for task in self.tasks.values() if task.purpose == 'analysis'
+                     and (not active_only or task.status == 'running')]
+        return [task.snapshot() for task in tasks]
+
+    def start(self, task):
+        if not task.background:
+            return task
+        with task.lock:
+            if task.worker is None and task.status == 'running' and not task.stop.is_set():
+                task.worker = threading.Thread(target=self._run_task, args=(task,),
+                                               name='analysis-' + task.id[:8], daemon=True)
+                task.worker.start()
+        return task
+
+    def _run_task(self, task):
+        try:
+            while not task.stop.is_set():
+                tick = time.monotonic()
+                idle = False
+                # Seek, inference, and publication are one ordered operation.
+                # A slow observer cannot hold this lock or delay the producer.
+                with task.processing_lock:
+                    if task.paused and not task.step_once:
+                        idle = True
+                    else:
+                        task.step_once = False
+                        packet = self._next_frame(task)
+                        if packet is None:
+                            self.finish(task, 'stopped' if task.stop.is_set() else 'eof')
+                            break
+                        with task.lock:
+                            task.latest_packet = packet
+                            task.packet_serial += 1
+                if idle:
+                    task.wake.wait(.2)
+                else:
+                    fps = task.request.settings.sampleFps
+                    if task.request.source_type == 'file':
+                        fps = min(fps, task.metadata['fps'])
+                    # Videos never run faster than their media clock; slow
+                    # inference still visits every frame without accumulating.
+                    task.wake.wait(max(0, 1 / max(1, fps) - (time.monotonic() - tick)))
+                task.wake.clear()
+        except Exception as exc:
+            self.finish(task, 'error', str(exc))
+        finally:
+            if task.status == 'running':
+                self.finish(task, 'stopped')
+            task.done.set()
+
+    def set_paused(self, task, paused):
+        if task.request.source_type != 'file' or not task.background:
+            return task.snapshot()
+        with task.processing_lock, task.lock:
+            task.paused = bool(paused)
+            task.step_once = False
+        task.wake.set()
+        return task.snapshot()
+
+    def stop_task(self, task):
+        task.stop.set()
+        task.wake.set()
+        self.finish(task, 'stopped')
+        worker = task.worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=2)
+        return task.snapshot()
+
+    def shutdown(self):
+        with self.lock:
+            tasks = list(self.tasks.values())
+        # Signal every producer first, so shutdown is not delayed by another
+        # task starting a fresh inference while a previous task is finishing.
+        for task in tasks:
+            task.stop.set()
+            task.wake.set()
+        for task in tasks:
+            if task.purpose == 'analysis':
+                self.stop_task(task)
+
     def finish(self, task, reason="eof", error=None):
         task.stop.set()
+        task.wake.set()
         with task.processing_lock, task.lock:
             if task.status != "running":
                 return
-            self.archive_segment(task, reason)
-            task.stop.set()
+            try:
+                self.archive_segment(task, reason)
+            except Exception:
+                error = error or '任务结果归档失败，请检查记录目录及磁盘空间'
             task.status = "error" if error else "finished"
             task.error = error
             task.reason = reason
             if reason != 'eof':
                 self.speakers.cancel_task(task.id)
             if task.cap is not None:
-                task.cap.release()
-                task.cap = None
+                try:
+                    task.cap.release()
+                finally:
+                    task.cap = None
             task.pending_frame = None
-        folder = self.data / "results" / task.id
-        folder.mkdir(exist_ok=True)
-        (folder / "summary.json").write_text(json.dumps(task.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            folder = self.data / "results" / task.id
+            folder.mkdir(exist_ok=True)
+            (folder / "summary.json").write_text(json.dumps(task.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            with task.lock:
+                task.status = 'error'
+                task.error = task.error or '任务摘要保存失败，请检查记录目录及磁盘空间'
+        finally:
+            if task.worker is None:
+                task.done.set()
 
     @staticmethod
     def validate_position(metadata, position_ms):
@@ -222,9 +350,14 @@ class TaskManager:
                 log.write(json.dumps(record, ensure_ascii=False) + "\n")
             task.archived_segment_index = task.segment_index  # 重复 finish 不重复归档。
 
-    def seek(self, task, position_ms, seek_seq):
+    def seek(self, task, position_ms, seek_seq, paused=None):
         with task.processing_lock:
-            return self._seek(task, position_ms, seek_seq)
+            result = self._seek(task, position_ms, seek_seq)
+            if paused is not None and task.background:
+                task.paused = bool(paused)
+                task.step_once = task.paused  # Show the sought frame, then pause.
+            task.wake.set()
+            return result
 
     def _seek(self, task, position_ms, seek_seq):
         if task.request.source_type != "file" or task.stop.is_set():
@@ -246,6 +379,8 @@ class TaskManager:
             task.next_media_frame = pending[1] + 1
             task.media_frame_index, task.media_timestamp_ms = pending[1], pending[2]
             task.last, task.outputs = None, {}
+            task.latest_packet = None
+            task.packet_serial += 1
         return {"type": "seeked", "task_id": task.id, "seek_seq": seek_seq,
                 "alarm_records": list(task.alarm_records),
                 "segment_index": task.segment_index, "media_timestamp_ms": pending[2],
@@ -340,8 +475,9 @@ class TaskManager:
         return self.process_frame(task, frame, timestamp)
 
     def record_alarms(self, task, outputs, media_timestamp, occurred_at):
-        """每个类别/区域/片段只记录一次；JSONL保留全部确认历史。"""
+        """内存仅保留近期窗口；JSONL与累计计数保留全部确认历史。"""
         records = []
+        pending_ids = set()
         with task.lock:
             for output in outputs:
                 for alarm in output.alarms:
@@ -352,16 +488,22 @@ class TaskManager:
                         alarm.video_seconds = media_timestamp / 1000
                     else:
                         alarm.occurred_at = occurred_at
-                    if alarm.id not in task.alarm_ids:
+                    if alarm.id not in task.alarm_ids and alarm.id not in pending_ids:
                         records.append(alarm.model_dump(mode="json"))
+                        pending_ids.add(alarm.id)
             if records:
                 folder = self.data / "results" / task.id
                 folder.mkdir(exist_ok=True)
                 with (folder / "alarms.jsonl").open("a", encoding="utf-8") as log:
                     for record in records:
                         log.write(json.dumps(record, ensure_ascii=False) + "\n")
+                        if len(task.alarm_id_order) >= ALARM_DEDUP_LIMIT:
+                            task.alarm_ids.discard(task.alarm_id_order.popleft())
+                        task.alarm_id_order.append(record['id'])
                         task.alarm_ids.add(record["id"])
                         task.alarm_records.append(record)
+                        if len(task.alarm_records) > RECENT_ALARM_LIMIT:
+                            del task.alarm_records[:-RECENT_ALARM_LIMIT]
                         task.alarm_counts[record["kind"]] = task.alarm_counts.get(record["kind"], 0) + 1
             self.apply_alarm_totals(task, outputs)
 

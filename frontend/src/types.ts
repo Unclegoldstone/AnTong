@@ -162,6 +162,8 @@ export interface IncrementSnapshot {
   output: IncrementOutput
 }
 export interface TaskState {
+  background?: boolean
+  streamConnected?: boolean
   speakerStatus?: SpeakerJob | null
   violationRecords?: number
   recordingError?: string | null

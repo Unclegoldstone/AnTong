@@ -160,3 +160,38 @@
 .global-settings-button { border:1px solid var(--border, #ddd); border-radius:8px; width:36px; height:36px; }
 .global-settings-modal { width:min(580px, calc(100vw - 40px)); }
 .global-settings-error { color:#b42318; font-size:13px; }
+
+/* 桌面 B 栏仅保留视频卡片后，播放器占满剩余高度。
+   画面容器按父容器宽高等比适配，标记及 ROI 始终相对真实画面定位。 */
+@media (min-width: 981px) {
+  .center-panel { gap: 0; overflow: hidden; scrollbar-gutter: auto; }
+  .center-panel > .video-card {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .center-panel .video-heading,
+  .center-panel .analysis-toolbar,
+  .center-panel .zone-edit-toolbar,
+  .center-panel .error-banner,
+  .center-panel .playback-bar { flex: 0 0 auto; }
+  .center-panel .player-container:not(:fullscreen) {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .center-panel .player-container:not(:fullscreen) .video-mat {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+    container-type: size;
+  }
+  .center-panel .player-container:not(:fullscreen) .video-frame {
+    flex: none;
+    width: min(100cqw, calc(100cqh * var(--media-ratio, 1.7777778)));
+    max-width: 100%;
+    max-height: 100%;
+  }
+}
