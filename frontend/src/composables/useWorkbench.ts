@@ -1,5 +1,7 @@
 import { readBackendConnection, connectionStorageKey } from '../backendConnection'
 import { restoreServerTask } from '../backgroundTasks'
+import { runAnalysisBatch } from '../batchAnalysis'
+import type { AnalysisActionResult } from '../batchAnalysis'
 import { serializeInputs } from '../inputPersistence'
 import { refreshSnapshots } from '../snapshots'
 import { computed, nextTick, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
@@ -144,6 +146,9 @@ export function useWorkbench() {
   const selectedId = ref('')
   const tasks = reactive<Record<string, TaskState>>({})
   const loading = ref(false)
+  const batchBusy = ref<'start' | 'stop' | null>(null)
+  const pendingStarts = new Map<string, Promise<AnalysisActionResult>>()
+  const startableCount = computed(() => inputs.value.filter(s => !['running', 'starting', 'stopping'].includes(tasks[s.id]?.status || '')).length)
   const connectionError = ref('')
   const toast = ref('')
   let toastTimer: ReturnType<typeof setTimeout>
@@ -346,6 +351,7 @@ export function useWorkbench() {
   }
 
   async function connect(nextMode: Mode, url: string) {
+    if (batchBusy.value) return notify('请等待批量操作完成，再切换连接模式')
     if (runningCount.value) return notify('请先停止所有分析任务，再切换连接模式')
     if (nextMode === 'api') {
       try { const parsed = new URL(url); if (!['http:', 'https:'].includes(parsed.protocol)) throw Error() }
@@ -524,20 +530,39 @@ export function useWorkbench() {
     }
   }
 
-  async function start() {
-    const s = source.value
-    const task = current.value
-    if (!s || !task || locked.value) return
-    if (!s.online) return notify('摄像头离线，无法启动分析')
-    if (!s.incrementIds?.length) return notify('请至少选择一个增量')
-    if (!model.value?.available) return notify('当前增量不可用，请选择其他模型')
-    const error = validateSettings(task.draft, model.value.requiresRegion)
-    if (error) return notify(error)
+  function start(id = selectedId.value, quiet = false): Promise<AnalysisActionResult> {
+    if ((!quiet && batchBusy.value) || pendingStarts.has(id)) return Promise.resolve({ status: 'skipped' })
+    const operation = startInput(id, quiet)
+    pendingStarts.set(id, operation)
+    void operation.finally(() => { if (pendingStarts.get(id) === operation) pendingStarts.delete(id) })
+    return operation
+  }
+
+  async function startInput(id: string, quiet: boolean): Promise<AnalysisActionResult> {
+    const s = inputs.value.find(input => input.id === id)
+    const task = tasks[id]
+    if (!s || !task || ['running', 'starting', 'stopping'].includes(task.status)) return { status: 'skipped' }
+    const fail = (message: string): AnalysisActionResult => {
+      task.error = message
+      if (!quiet) notify(message)
+      return { status: 'failed', message }
+    }
+    if (!s.online) return fail('输入源离线，无法启动分析')
+    if (!s.incrementIds?.length) return fail('请至少选择一个增量')
     task.algorithmDrafts ||= {}
     task.algorithmDrafts[task.draft.incrementId] = clone(task.draft)
-    task.draft.roi = source.value?.roi
+    const algorithms = s.incrementIds.map(incrementId => ({
+      ...(task.algorithmDrafts?.[incrementId] || normalizeSettings({ ...task.draft, incrementId })), roi: s.roi,
+    }))
+    for (const config of algorithms) {
+      const increment = increments.value.find(item => item.id === config.incrementId)
+      if (!increment?.available) return fail('已启用的增量不可用，请检查模型配置')
+      const issue = validateSettings(config, increment.requiresRegion)
+      if (issue) return fail(issue)
+    }
+    task.draft.roi = s.roi
     task.snapshots = {}
-    task.settings = clone(task.draft)
+    task.settings = clone(algorithms.find(config => config.incrementId === task.draft.incrementId) || algorithms[0]!)
     task.stats = emptyStats()
     task.elapsed = 0
     task.history = []
@@ -567,24 +592,22 @@ export function useWorkbench() {
       if (mode.value === 'api') {
         if (!(await persistNow())) throw Error('输入源尚未保存，任务未启动，请检查后端连接后重试')
         if (s.deviceId) await captureFor(s)
-        const algorithms = s.incrementIds!.map(id => ({ ...(task.algorithmDrafts?.[id] || normalizeSettings({ ...task.settings, incrementId: id })), roi: s.roi }))
-        for (const config of algorithms) {
-          const issue = validateSettings(config, increments.value.find(m => m.id === config.incrementId)?.requiresRegion)
-          if (issue) throw Error(issue)
-        }
         task.background = !s.deviceId
         task.streamConnected = false
         const submitted = await api.start(baseUrl.value, s, task.settings, algorithms, task.startPosition || 0)
         task.taskId = submitted.id
         task.background = submitted.background ?? !s.deviceId
         if (submitted.task) restoreServerTask(task, s, submitted.task, true)
+        if (submitted.task?.status === 'error') throw new Error(submitted.task.error || '任务启动失败')
         attachStream(s.id, task)
       }
       if (task.status === 'starting') task.status = 'running'
-      notify(mode.value === 'mock' ? '演示任务已启动：统计为模拟数据，不分析视频内容' : '分析任务已提交')
+      if (!quiet) notify(mode.value === 'mock' ? '演示任务已启动：统计为模拟数据，不分析视频内容' : '分析任务已提交')
+      return { status: 'done' }
     } catch (error) {
       task.status = 'error'
       task.error = error instanceof Error ? error.message : '任务启动失败'
+      return { status: 'failed', message: task.error }
     }
   }
 
@@ -791,15 +814,18 @@ export function useWorkbench() {
     }
   }
 
-  async function stop(id = selectedId.value) {
+  async function stop(id = selectedId.value, quiet = false): Promise<AnalysisActionResult> {
+    if (!quiet && batchBusy.value) return { status: 'skipped' }
+    // A global stop also covers an individual start whose HTTP request is pending.
+    if (pendingStarts.has(id)) await pendingStarts.get(id)
     const task = tasks[id]
-    if (!task || task.status !== 'running') return
+    if (!task || !['running', 'stopping'].includes(task.status)) return { status: 'skipped' }
     task.status = 'stopping'
     clearReconnect(id)
     try {
       if (mode.value === 'api' && task.taskId) {
         const socket = sockets.get(id)
-        if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'stop' }))
+        try { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'stop' })) } catch { /* HTTP停止请求仍须发送。 */ }
         const result = await api.stop(baseUrl.value, task.taskId)
         if (!result.ok) throw new Error('后端未确认停止，请重试')
       }
@@ -810,11 +836,28 @@ export function useWorkbench() {
       task.awaitingResume = false
       pendingAcks.delete(id)
       releaseUnused()
-      notify('分析已停止，统计结果已保留')
+      if (!quiet) notify('分析已停止，统计结果已保留')
+      return { status: 'done' }
     } catch (error) {
       task.status = task.background ? 'stopping' : 'running'
-      notify(task.background ? '停止状态尚未确认，正在查询后端；请勿重复启动任务' : error instanceof Error ? error.message : '停止失败，请重试')
+      const message = task.background ? '停止状态尚未确认，正在查询后端；请勿重复启动任务' : error instanceof Error ? error.message : '停止失败，请重试'
+      if (!quiet) notify(message)
+      return { status: 'failed', message }
     }
+  }
+
+  async function controlAll(action: 'start' | 'stop') {
+    if (batchBusy.value || loading.value) return
+    batchBusy.value = action
+    try {
+      const ids = inputs.value.map(input => input.id)
+      const result = await runAnalysisBatch(ids, id => action === 'start' ? start(id, true) : stop(id, true), action === 'stop')
+      const verb = action === 'start' ? '启动' : '结束'
+      const summary = `已${verb} ${result.done.length} 路，跳过 ${result.skipped.length} 路`
+      const failure = result.failed[0]
+      const name = failure && (inputs.value.find(input => input.id === failure.id)?.name || failure.id)
+      notify(failure ? `${summary}，${result.failed.length} 路未成功（${name}：${failure.message || '请检查任务状态'}）` : summary + (mode.value === 'mock' ? '（演示模式）' : ''))
+    } finally { batchBusy.value = null }
   }
 
   let polling = false
@@ -857,7 +900,7 @@ export function useWorkbench() {
     for (const file of files.value) if (file.url) URL.revokeObjectURL(file.url)
   })
   void refresh()
-  return { persistenceStatus, persistNow, setInputRoi, exportVideo, exportBusy, inputs, addInput, configureInput, removeInput, selectIncrement, toggleIncrement, resetAlgorithmSettings, previewStream, cameraMessage, detectingCamera, detectLocalCameras, closeCamera, mode, baseUrl, cameras, files, increments, selectedId, source, current, tasks, loading, connectionError, toast, runningCount, model, activeModel, locked, notify, refresh, connect, select, addFiles, saveSettings, start, stop, seekVideo, toggleProcessingPlayback }
+  return { batchBusy, startableCount, startAll: () => controlAll('start'), stopAll: () => controlAll('stop'), persistenceStatus, persistNow, setInputRoi, exportVideo, exportBusy, inputs, addInput, configureInput, removeInput, selectIncrement, toggleIncrement, resetAlgorithmSettings, previewStream, cameraMessage, detectingCamera, detectLocalCameras, closeCamera, mode, baseUrl, cameras, files, increments, selectedId, source, current, tasks, loading, connectionError, toast, runningCount, model, activeModel, locked, notify, refresh, connect, select, addFiles, saveSettings, start, stop, seekVideo, toggleProcessingPlayback }
 }
 
 

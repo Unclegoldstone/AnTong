@@ -195,3 +195,18 @@
     max-height: 100%;
   }
 }
+
+/* Global controls remain visible beside the workspace title on small screens. */
+.workspace-info{flex-shrink:0}
+.batch-controls{display:flex;align-items:center;gap:8px}
+.batch-controls .primary-button,.batch-controls .stop-button{height:33px;padding:0 12px;white-space:nowrap}
+@media(max-width:980px){
+  .page-heading{height:auto;min-height:65px;flex-wrap:wrap;padding-top:12px;padding-bottom:12px;gap:10px}
+  .page-heading .workspace-info{display:flex;flex-wrap:wrap;gap:10px}
+  .workspace-info>span:first-child{font-size:10px}
+}
+@media(max-width:560px){
+  .page-heading .workspace-info{width:100%;justify-content:space-between}
+  .batch-controls{gap:6px}
+  .batch-controls .primary-button,.batch-controls .stop-button{padding:0 8px;font-size:11px}
+}

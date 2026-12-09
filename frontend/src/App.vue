@@ -22,7 +22,7 @@ let networkPreviewSocket: WebSocket | null = null
 let networkPreviewObjectUrl = ''
 
 const w = useWorkbench()
-const { previewStream, cameraMessage, detectingCamera, mode, baseUrl, inputs, cameras, files, increments, selectedId, source, current, tasks, loading, connectionError, toast, runningCount, model, activeModel, locked } = w
+const { batchBusy, startableCount, previewStream, cameraMessage, detectingCamera, mode, baseUrl, inputs, cameras, files, increments, selectedId, source, current, tasks, loading, connectionError, toast, runningCount, model, activeModel, locked } = w
 const trackerFields = [
   {key:'track_high_thresh',label:'高分阈值',max:1,step:.01},
   {key:'track_low_thresh',label:'低分阈值',max:1,step:.01},
@@ -444,6 +444,10 @@ async function applyConnection() {
   await w.connect(connectionMode.value, connectionUrl.value)
   connectionDialog.value?.close()
 }
+async function runAllTasks() {
+  if (drawing.value || drawingZone.value || returnToIncrementDialog.value) return w.notify('请先完成区域绘制并保存参数设置')
+  await w.startAll()
+}
 async function runTask() {
   if (drawing.value || drawingZone.value || returnToIncrementDialog.value) return w.notify('请先完成区域绘制并保存参数设置')
   await w.start()
@@ -473,7 +477,13 @@ function onMediaError() {
 
     <section class="page-heading">
       <div class="heading-title"><span class="page-icon"><Video :size="20" /></span><h1>视频分析工作台</h1><span class="heading-sub">让每一处风险，都被看见</span></div>
-      <div class="workspace-info"><span><span class="status-dot" :class="runningCount ? 'green' : 'gray'"></span>{{ runningCount }} 个分析任务运行中</span><span class="vertical-rule"></span><span>本地工作空间</span></div>
+      <div class="workspace-info">
+        <span><span class="status-dot" :class="runningCount ? 'green' : 'gray'"></span>{{ runningCount }} 个分析任务运行中</span>
+        <div class="batch-controls" role="group" aria-label="全部输入源分析控制" :aria-busy="!!batchBusy">
+          <button type="button" class="primary-button" :disabled="loading || !!batchBusy || !startableCount" title="使用每个输入源各自的增量和参数开始分析，跳过已运行的任务" @click="runAllTasks"><LoaderCircle v-if="batchBusy === 'start'" :size="14" class="spin" /><Play v-else :size="14" fill="currentColor" />{{ batchBusy === 'start' ? '正在批量启动' : '一键开始分析' }}</button>
+          <button type="button" class="stop-button" :disabled="loading || !!batchBusy || !runningCount" title="结束所有输入源的分析，保留已有统计和违规记录" @click="w.stopAll()"><LoaderCircle v-if="batchBusy === 'stop'" :size="14" class="spin" /><CircleStop v-else :size="15" />{{ batchBusy === 'stop' ? '正在批量结束' : '一键结束分析' }}</button>
+        </div>
+      </div>
     </section>
 
     <main class="workspace">
@@ -545,7 +555,7 @@ function onMediaError() {
               </div>
             </details>
           </template>
-        </div><div class="run-controls"><button v-if="current?.status !== 'running'" class="primary-button" :disabled="!current || locked || !source?.online || !model?.available" @click="runTask"><LoaderCircle v-if="current?.status === 'starting' || current?.status === 'stopping'" class="spin" :size="16" /><Play v-else :size="16" fill="currentColor" />{{ current?.status === 'starting' ? '正在启动' : current?.status === 'stopping' ? '正在停止' : mode === 'mock' ? '开始演示分析' : '开始分析' }}</button><button v-else class="stop-button" @click="w.stop()"><CircleStop :size="17" />停止分析</button><button type="button" class="export-video-button" :disabled="!current || source?.kind !== 'file' || mode !== 'api' || w.exportBusy(current) || !source.incrementIds?.length || !model?.available" @click="w.exportVideo(showOverlay)"><LoaderCircle v-if="w.exportBusy(current)" class="spin" :size="15" /><ArrowDownToLine v-else :size="15" />按照当前配置导出视频</button>
+        </div><div class="run-controls"><button v-if="current?.status !== 'running'" class="primary-button" :disabled="!current || locked || !!batchBusy || !source?.online || !model?.available" @click="runTask"><LoaderCircle v-if="current?.status === 'starting' || current?.status === 'stopping'" class="spin" :size="16" /><Play v-else :size="16" fill="currentColor" />{{ current?.status === 'starting' ? '正在启动' : current?.status === 'stopping' ? '正在停止' : mode === 'mock' ? '开始演示分析' : '开始分析' }}</button><button v-else class="stop-button" :disabled="!!batchBusy" @click="w.stop()"><CircleStop :size="17" />停止分析</button><button type="button" class="export-video-button" :disabled="!current || source?.kind !== 'file' || mode !== 'api' || w.exportBusy(current) || !source.incrementIds?.length || !model?.available" @click="w.exportVideo(showOverlay)"><LoaderCircle v-if="w.exportBusy(current)" class="spin" :size="15" /><ArrowDownToLine v-else :size="15" />按照当前配置导出视频</button>
           <div v-if="current?.videoExport" class="video-export-status" role="status">
             <template v-if="w.exportBusy(current)"><span>{{ current.videoExport.status === 'preparing' ? '正在准备视频…' : current.videoExport.status === 'finalizing' ? '正在完成视频编码…' : '正在导出：' + current.videoExport.processed_frames + ' / ' + current.videoExport.total_frames + ' 帧' }}</span><progress :value="current.videoExport.progress" max="100"></progress></template>
             <template v-else-if="current.videoExport.status === 'completed'"><b>视频导出完成</b><span class="export-path">{{ current.videoExport.output_path }}</span></template>
