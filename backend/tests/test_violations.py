@@ -210,15 +210,21 @@ class ViolationTests(unittest.TestCase):
         from test_snapshot_runtime import SnapshotRuntimeTests
         with tempfile.TemporaryDirectory() as tmp:
             manager,model=SnapshotRuntimeTests().manager(Path(tmp));manager.evidence.ocr=ocr()
-            model._model.ppe_rows=[]  # 两种装备均未检出，实际采样才触发新策略留档。
+            model._model.ppe_rows=[([20,20,50,45],.95,1)]
             # 摄像头来源无需为该调度测试上传文件。
             request=TaskRequest(source_id='local-test',source_type='camera',source_code='runtime',record_violations=True,settings={'incrementId':'increment_001_ppe','snapshotInterval':5})
             source=manager.create(request);frame=np.zeros((240,320,3),np.uint8)
-            a=manager.process_frame(source,frame,0);b=manager.process_frame(source,frame,40);c=manager.process_frame(source,frame,5000)
+            for t in range(0,3000,200):
+                a=manager.process_frame(source,frame,t)
+            b=manager.process_frame(source,frame,5000)
+            for t in range(60000,63000,200):
+                c=manager.process_frame(source,frame,t)
             self.assertEqual([p['violation_records'] for p in [a,b,c]],[1,1,2])
             self.assertEqual(manager.evidence.query()['total'],2)
+            for t in range(120000,122800,200):
+                manager.process_frame(source,frame,t)
             with patch.object(manager.evidence,'save',side_effect=OSError('disk full')):
-                packet=manager.process_frame(source,frame,10000)
+                packet=manager.process_frame(source,frame,122800)
                 self.assertIn('disk full',packet['recording_error'])
             manager.finish(source,'stopped')
 

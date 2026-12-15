@@ -21,8 +21,10 @@ class InferenceTests(unittest.TestCase):
             for session in (a,b):
                 output=model.infer(np.zeros((240,320,3),np.uint8),task_id='a',camera_id='b',
                     frame_id=0,timestamp_ms=0,session=session)
-                self.assertEqual([(m.key,m.value) for m in output.statistics],[('improper_attire',1)])
-                self.assertFalse(hasattr(session,'tracker'))
+                self.assertFalse(output.sampled)
+                self.assertEqual(output.statistics, [])
+                self.assertEqual(output.inspection['collected'], 1)
+            self.assertIsNot(a.inspection, b.inspection)
         self.assertEqual(created,['person.pt','ppe.pt'])
         self.assertEqual(model.load_count,1)
         self.assertIsNot(a,b)
@@ -31,7 +33,7 @@ class InferenceTests(unittest.TestCase):
     def test_finished_session_rejects_more_frames(self):
         model=detector(); session=model.create_session()
         model.finish_session(session,0,'stopped')
-        with self.assertRaisesRegex(ValueError,'快照会话已结束'):
+        with self.assertRaisesRegex(ValueError,'巡检会话已结束'):
             model.infer(np.zeros((240,320,3),np.uint8),task_id='a',camera_id='b',
                 frame_id=0,timestamp_ms=0,session=session)
 

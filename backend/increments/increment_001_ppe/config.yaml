@@ -1,4 +1,4 @@
-# 每个模型只加载一份；单帧检测无跟踪器、跨帧确认或违规去重。
+# 模型进程内共享。人员轨迹及票数仅在单路、单次巡检内保留。
 person_weights: weights/yolo11s.pt
 ppe_weights: weights/best.pt
 device: auto
@@ -7,5 +7,10 @@ ppe_image_size: 640
 person_confidence: 0.10
 padding: 0.10
 batch_size: 8
-min_person_height: 64
-conflict_margin: 0.10
+min_person_height: 120
+max_part_overlap: 0.40
+min_votes: 8
+vote_ratio: 0.90
+strong_conflict: 0.75
+vest_review_weights: weights/vest_za3.npz
+vest_negative_margin: -0.18

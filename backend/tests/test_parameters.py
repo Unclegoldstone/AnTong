@@ -6,17 +6,36 @@ from increments.increment_001_ppe.inference import PPEDetector
 
 
 class ParameterTests(unittest.TestCase):
-    def test_snapshot_defaults_validation_and_legacy_payload(self):
+    def test_inspection_defaults_validation_and_legacy_payload(self):
         defaults=Settings(incrementId='increment_001_ppe')
-        self.assertEqual(defaults.snapshotInterval,5)
+        self.assertEqual((defaults.inspectionInterval, defaults.inspectionWindow,
+                          defaults.inspectionSamples, defaults.vestReview), (60, 3, 15, 'auto'))
         for value in [-1,3601,float('nan')]:
             with self.assertRaises(ValueError): Settings(incrementId='increment_001_ppe',snapshotInterval=value)
         for value in [float('nan'),1.1]:
             with self.assertRaises(ValueError): Settings(incrementId='increment_001_ppe',personConfidence=value)
-        # 旧请求字段仍可解析，但不创建跟踪器或跨帧确认状态。
-        legacy=Settings(incrementId='increment_001_ppe',tracker={'track_buffer':17},confirmation={'window':2})
-        session=PPEDetector().create_session(legacy)
-        self.assertFalse(hasattr(session,'tracker')); self.assertFalse(hasattr(session,'state'))
+        legacy=Settings(incrementId='increment_001_ppe',snapshotInterval=0,
+                        tracker={'track_buffer':17},confirmation={'window':2})
+        self.assertEqual((legacy.inspectionInterval, legacy.inspectionWindow, legacy.inspectionSamples), (60,3,15))
+
+    def test_inspection_bounds_and_related_fields(self):
+        for values in (
+            {'inspectionInterval':3, 'inspectionWindow':3, 'inspectionSamples':45, 'vestReview':'base'},
+            {'inspectionInterval':3600, 'inspectionWindow':15, 'inspectionSamples':60, 'vestReview':'review'},
+            {'inspectionInterval':3, 'inspectionWindow':1, 'inspectionSamples':8, 'vestReview':'auto'},
+        ):
+            with self.subTest(valid=values):
+                actual=Settings(incrementId='increment_001_ppe', **values)
+                self.assertEqual({k:getattr(actual, k) for k in values}, values)
+        for values in (
+            {'inspectionInterval':2}, {'inspectionInterval':3601}, {'inspectionInterval':float('nan')},
+            {'inspectionWindow':0}, {'inspectionWindow':16}, {'inspectionInterval':3, 'inspectionWindow':4},
+            {'inspectionSamples':7}, {'inspectionSamples':61, 'inspectionWindow':15},
+            {'inspectionWindow':1, 'inspectionSamples':16}, {'inspectionSamples':10.5},
+            {'vestReview':'invalid'},
+        ):
+            with self.subTest(invalid=values), self.assertRaises(ValueError):
+                Settings(incrementId='increment_001_ppe', **values)
 
     def test_parameters_are_isolated_and_drive_real_person_model(self):
         model=PPEDetector()

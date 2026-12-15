@@ -56,6 +56,7 @@ class IncrementOutput(BaseModel):
     frame_id: int
     timestamp_ms: float
     sampled: bool = True
+    inspection: dict | None = None
     sample_timestamp_ms: float | None = None
     sample_media_timestamp_ms: float | None = None
     sampled_at: str | None = None
@@ -144,7 +145,11 @@ class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     incrementId: str = Field(min_length=1, max_length=80)
     threshold: float = Field(default=.25, ge=.1, le=.99)
-    snapshotInterval: float = Field(default=5., ge=0, le=3600)  # 0为逐帧独立检测。
+    snapshotInterval: float = Field(default=5., ge=0, le=3600)  # 仅读取旧配置。
+    inspectionInterval: float = Field(default=60, ge=3, le=3600)
+    inspectionWindow: float = Field(default=3, ge=1, le=15)
+    inspectionSamples: int = Field(default=15, ge=8, le=60)
+    vestReview: Literal['auto', 'base', 'review'] = 'auto'
     sampleFps: int = Field(default=25, ge=1, le=25)
     duration: float = Field(default=0, ge=0, le=60)
     roi: tuple[float, float, float, float] | None = None
@@ -156,6 +161,10 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def validate_roi(self):
+        if self.inspectionWindow > self.inspectionInterval:
+            raise ValueError("巡检周期不能小于采样窗口")
+        if self.inspectionSamples > self.inspectionWindow * 15:
+            raise ValueError("采样频率不能超过每秒 15 帧")
         if self.roi:
             a, b, c, d = self.roi
             if not all(0 <= x <= 1 for x in self.roi) or a >= c or b >= d:

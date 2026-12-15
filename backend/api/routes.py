@@ -20,7 +20,7 @@ exporter = VideoExporter(manager)
 
 @router.get("/health")
 def health():
-    return {"ok": True, "mode": "real_inference", "increment": "increment_001_ppe", "version": "1.2.0", "tracking": None, "ppe_mode": "snapshot"}
+    return {"ok": True, "mode": "real_inference", "increment": "increment_001_ppe", "version": "1.2.0", "tracking": "inspection_window", "ppe_mode": "periodic_inspection"}
 
 
 @router.get("/api/v1/cameras")
@@ -160,6 +160,7 @@ async def observe_background(websocket, task):
     await websocket.accept()
     sent_serial = -1
     sent_frame = None
+    sent_inspection = None
     in_flight = False
     try:
         await websocket.send_json({'type': 'task', 'task': task.snapshot()})
@@ -168,7 +169,13 @@ async def observe_background(websocket, task):
                 serial = task.packet_serial
                 packet = task.latest_packet
                 status = task.status
+                inspection = task.latest_inspection
             if not in_flight and packet is not None and serial != sent_serial:
+                if inspection and sent_inspection != inspection['output']['frame_id']:
+                    # 重连或慢客户端仅补发一次对应的画面，保持当前播放帧不变。
+                    sent_inspection = inspection['output']['frame_id']
+                    if packet['frame_id'] != sent_inspection:
+                        packet = {**packet, 'inspection_snapshot': inspection}
                 await websocket.send_json(packet)
                 sent_serial = serial
                 sent_frame = (packet['frame_id'], packet.get('seek_seq', 0))

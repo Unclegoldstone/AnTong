@@ -85,7 +85,7 @@ onUnmounted(() => { epoch++; clearTimeout(timer) })
         <label class="modal-label" for="speaker-vest">未穿安全服／反光衣</label><input id="speaker-vest" :value="modelValue.vest_text" maxlength="300" required @input="update({vest_text: ($event.target as HTMLInputElement).value})" />
         <details><summary>明火与烟雾播报文字</summary><label class="modal-label" for="speaker-fire">明火确认报警</label><input id="speaker-fire" :value="modelValue.fire_text" maxlength="300" required @input="update({fire_text: ($event.target as HTMLInputElement).value})" /><label class="modal-label" for="speaker-smoke">烟雾确认报警</label><input id="speaker-smoke" :value="modelValue.smoke_text" maxlength="300" required @input="update({smoke_text: ($event.target as HTMLInputElement).value})" /></details>
         <label class="modal-label" for="speaker-intrusion">危险区入侵确认报警</label><input id="speaker-intrusion" :value="modelValue.intrusion_text" maxlength="300" required @input="update({intrusion_text: ($event.target as HTMLInputElement).value})" />
-        <p class="modal-hint">增量1仅在实际采样发现违规时提醒；增量2、增量3仅在新确认报警时提醒。不依赖保存快照开关，导出视频不播报。</p>
+        <p class="modal-hint">增量1仅在巡检确认违规时提醒。增量2、增量3仅在新确认报警时提醒。不依赖保存快照开关，导出视频不播报。</p>
         <label class="modal-label" for="speaker-test-text">试播内容</label><input id="speaker-test-text" v-model="testText" maxlength="300" />
         <button type="button" class="secondary-button speaker-test-button" :disabled="!selected || loading || testing" @click="test">{{ testing ? '正在试播…' : '向所选扬声器试播' }}</button>
         <p v-if="job" class="modal-hint" role="status">{{ speakerStatusLabels[job.status] }}{{ job.error ? '：' + job.error : '' }}<span v-if="job.status === 'completed'">，请现场确认声音。</span></p>

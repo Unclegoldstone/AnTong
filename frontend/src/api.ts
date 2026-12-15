@@ -1,6 +1,7 @@
 import type { ServerTask } from './backgroundTasks'
 import type { SavedInput } from './inputPersistence'
-import type { Increment, Settings, Source, IncrementOutput, DisplaySettings, VideoExportJob, ViolationRecord } from './types'
+import type { Increment, Settings, Source, IncrementOutput, DisplaySettings, VideoExportJob, ViolationRecord, InspectionPage } from './types'
+import { normalizeSettings } from './lib.ts'
 import type { SpeakerCatalog, SpeakerJob, SpeakerSettings } from './types'
 import { defaultSpeakerSettings } from './speakers.ts'
 
@@ -34,6 +35,11 @@ async function prepare(base: string, source: Source): Promise<UploadedVideo> {
   source.uploadedVideo = uploaded
   return uploaded
 }
+function taskSettings(settings: Settings, algorithms: Settings[]) {
+  const upgrade = (config: Settings) => config.incrementId === 'increment_001_ppe' ? normalizeSettings(config) : config
+  return { settings: upgrade(settings), algorithms: algorithms.map(upgrade) }
+}
+
 export const api = {
   alarmDownload: (base: string, id: string) => base.replace(/\/$/, '') + '/api/v1/tasks/' + encodeURIComponent(id) + '/alarms',
   tasks: (base: string) => request<{items: ServerTask[]}>(base, '/api/v1/tasks?active_only=true'),
@@ -46,6 +52,12 @@ export const api = {
   speakerJob: (base: string, id: string) => request<SpeakerJob>(base, '/api/v1/speakers/jobs/' + encodeURIComponent(id)),
   taskSpeaker: (base: string, id: string) => request<SpeakerJob | null>(base, '/api/v1/speakers/tasks/' + encodeURIComponent(id)),
   prepare,
+  inspections: (base: string, filters: {source: string; date: string; task_id: string; page: number}) =>
+    request<InspectionPage>(base, '/api/v1/violations/inspections?' + new URLSearchParams({
+      source: filters.source, date: filters.date, task_id: filters.task_id, page: String(filters.page), page_size: '30',
+    })),
+  violationOverview: (base: string, id: string) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/overview',
+  violationPerson: (base: string, id: string, index: number) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/people/'+index,
   violations: (base: string, filters: {source: string;date: string;increment: string;status: string;category: string;page: number}) => request<{items: ViolationRecord[];total: number}>(base, '/api/v1/violations?' + new URLSearchParams(Object.entries(filters).map(([key,value])=>[key,String(value)])).toString()),
   violationOptions: (base: string) => request<{sources:{source_code:string;source_name:string}[];dates:string[];increments:string[]}>(base, '/api/v1/violations/options'),
   violation: (base: string, id: string) => request<ViolationRecord>(base, '/api/v1/violations/'+encodeURIComponent(id)),
@@ -64,14 +76,14 @@ export const api = {
       body: JSON.stringify({ stream_url: source.streamUrl || undefined, source_id: sourceId, input_id: source.id, source_type: source.kind,
         speaker: { ...defaultSpeakerSettings(source.speaker), enabled: false }, // 暂停播报，忽略旧输入源的启用状态。
         source_code: source.recordingCode, source_name: source.name, record_violations: source.recordViolations !== false, ocr_roi: source.ocrRoi || [0,0,1,.2],
-        input_roi: source.roi || null, loop: source.kind === 'file' && !!source.loop, start_position_ms: source.kind === 'file' ? startPosition * 1000 : 0, settings, algorithms }),
+        input_roi: source.roi || null, loop: source.kind === 'file' && !!source.loop, start_position_ms: source.kind === 'file' ? startPosition * 1000 : 0, ...taskSettings(settings, algorithms) }),
     })
   },
   async exportVideo(base: string, source: Source, settings: Settings, algorithms: Settings[], display: DisplaySettings, overlay: boolean) {
     const video = await prepare(base, source)
     return request<VideoExportJob>(base, '/api/v1/exports', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source_id: video.id, input_id: source.id, source_type: 'file', input_roi: source.roi || null, settings, algorithms, display, overlay }),
+      body: JSON.stringify({ source_id: video.id, input_id: source.id, source_type: 'file', source_name: source.name, source_code: source.recordingCode, input_roi: source.roi || null, ...taskSettings(settings, algorithms), display, overlay }),
     })
   },
   exportStatus: (base: string, id: string) => request<VideoExportJob>(base, `/api/v1/exports/${encodeURIComponent(id)}`),

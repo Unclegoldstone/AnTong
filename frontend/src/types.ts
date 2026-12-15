@@ -67,7 +67,12 @@ export interface DangerAreaSettings {
 export interface Settings {
   dangerArea?: DangerAreaSettings
   incrementId: string
+  /** 旧版单帧快照字段。升级为巡检配置后不再提交此字段。 */
   snapshotInterval?: number
+  inspectionInterval?: number
+  inspectionWindow?: number
+  inspectionSamples?: number
+  vestReview?: 'auto' | 'base' | 'review'
   threshold: number
   sampleFps: number
   duration: number
@@ -247,6 +252,13 @@ export interface AlarmRecord {
   segment_index: number
 }
 export interface IncrementOutput {
+  inspection?: {
+    status: 'collecting' | 'waiting' | 'completed' | 'incomplete' | 'snapshot'
+    collected: number
+    expected: number
+    next_ms?: number | null
+    window_start_ms?: number | null
+  } | null
   sampled?: boolean
   sample_timestamp_ms?: number | null
   sample_media_timestamp_ms?: number | null
@@ -264,6 +276,7 @@ export interface IncrementOutput {
   annotations: Annotation[]
 }
 export interface FramePacket {
+  inspection_snapshot?: { output: IncrementOutput; width: number; height: number; image_base64: string }
   speaker_status?: SpeakerJob | null
   violation_records?: number
   recording_error?: string | null
@@ -292,7 +305,44 @@ export interface FramePacket {
   output: IncrementOutput
 }
 
+export interface InspectionCounts {
+  total_people: number
+  compliant: number
+  improper_attire: number
+  unknown: number
+  no_helmet: number
+  no_vest: number
+  both_missing: number
+}
+export interface InspectionPage {
+  items: {
+    id: string
+    task_id: string
+    source_code: string
+    source_name: string
+    saved_at: string
+    date: string
+    cycle_index: number
+    segment_index: number
+    video_seconds: number | null
+    statistics: InspectionCounts | null
+    inspection: NonNullable<IncrementOutput['inspection']>
+    violation_id: string | null
+  }[]
+  total: number
+  page: number
+  page_size: number
+  totals: InspectionCounts & { completed: number; incomplete: number; violating_inspections: number }
+}
 export interface ViolationRecord {
+  overview_path?: string | null
+  person_images?: {
+    image_path: string
+    annotation_id: string
+    target_id: string | null
+    helmet: boolean | null
+    vest: boolean | null
+  }[]
   id: string
   record_type: 'violation_snapshot'
   source_code: string

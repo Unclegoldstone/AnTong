@@ -23,6 +23,10 @@ let networkPreviewObjectUrl = ''
 
 const w = useWorkbench()
 const { batchBusy, startableCount, previewStream, cameraMessage, detectingCamera, mode, baseUrl, inputs, cameras, files, increments, selectedId, source, current, tasks, loading, connectionError, toast, runningCount, model, activeModel, locked } = w
+const inspectionIssue = computed(() => {
+  const draft = current.value?.draft
+  return draft?.incrementId === 'increment_001_ppe' ? validateSettings(draft) : null
+})
 const trackerFields = [
   {key:'track_high_thresh',label:'高分阈值',max:1,step:.01},
   {key:'track_low_thresh',label:'低分阈值',max:1,step:.01},
@@ -469,7 +473,7 @@ function onMediaError() {
       <div class="header-right">
         <span class="header-clock">{{ dateText }} <b>{{ timeText }}</b></span>
         <span class="header-divider"></span>
-        <button class="connection-button" :disabled="mode !== 'api'" @click="violationReview?.open()"><FolderOpen :size="15" />违规审阅</button>
+        <button class="connection-button" :disabled="mode !== 'api'" @click="violationReview?.open()"><FolderOpen :size="15" />违规审阅与巡检</button>
         <button class="connection-button" @click="openConnection"><span class="status-dot" :class="mode === 'mock' ? 'amber' : connectionError ? 'red' : 'green'"></span>{{ mode === 'mock' ? '演示模式' : connectionError ? '连接异常' : '后端已连接' }}<ChevronDown :size="14" /></button>
         <button type="button" class="icon-button global-settings-button" aria-label="全局设置" title="全局设置" @click="globalSettings?.open()"><Settings :size="21" /></button>
       </div>
@@ -561,9 +565,9 @@ function onMediaError() {
             <template v-else-if="current.videoExport.status === 'completed'"><b>视频导出完成</b><span class="export-path">{{ current.videoExport.output_path }}</span></template>
             <span v-else class="export-error">{{ current.videoExport.error || '导出未完成' }}</span>
           </div>
-          <p v-if="mode === 'api' && source?.incrementIds?.some(id=>['increment_001_ppe','increment_003_danger_area'].includes(id)) && source.recordViolations !== false" class="recording-status">增量1 / 增量3违规记录自动保存 · 已保存 {{ current?.violationRecords || 0 }} 条</p>
+          <p v-if="mode === 'api' && source?.incrementIds?.some(id=>['increment_001_ppe','increment_003_danger_area'].includes(id)) && source.recordViolations !== false" class="recording-status">自动保存已开启 · 违规证据 {{ current?.violationRecords || 0 }} 条</p>
           <p v-if="current?.recordingError" class="export-error" role="alert">{{current.recordingError}}</p>
-          <p class="export-video-note">从头到尾推理一遍，保留原音轨；保存至 outputs，同名结果成功后替换。</p>
+          <p class="export-video-note">导出完整视频并保留原音轨。增量1按巡检设置分析。结果保存至 outputs，成功后替换同名文件。</p>
           <p><span class="status-dot" :class="current?.status === 'running' ? 'green' : 'gray'"></span>{{ locked ? '运行期间配置已锁定，停止后可修改' : '设置仅应用于当前选中的输入源' }}</p></div></section>
 
         <!-- 只展示当前增量返回的计数，避免引入累计、趋势或运行指标。 -->
@@ -575,7 +579,7 @@ function onMediaError() {
             <h3>累计告警</h3><p class="count-caption">本次任务内各类别首次确认次数，持续告警不重复计数。</p>
             <div class="simple-counts"><div v-for="metric in current.output.statistics.filter(m => ['fire_alarm_events', 'smoke_alarm_events'].includes(m.key))" :key="metric.key" class="count-row"><span>{{ metric.name }}</span><strong>{{ metric.value }}<small>{{ metric.unit }}</small></strong></div></div>
           </div>
-          <p v-else-if="mode === 'api' && current?.output?.increment_id === 'increment_001_ppe'" class="snapshot-stat-caption">最近快照统计：{{ source?.kind === 'file' ? '视频第 ' + ((current.output.sample_media_timestamp_ms || 0) / 1000).toFixed(2) + ' 秒' : current.output.sampled_at ? new Date(current.output.sampled_at).toLocaleTimeString('zh-CN', { hour12: false }) : '等待采样' }}</p>
+          <p v-else-if="mode === 'api' && current?.output?.increment_id === 'increment_001_ppe'" class="snapshot-stat-caption">最近巡检结果 · {{ source?.kind === 'file' ? '视频第 ' + ((current.output.sample_media_timestamp_ms || 0) / 1000).toFixed(2) + ' 秒' : current.output.sampled_at ? new Date(current.output.sampled_at).toLocaleTimeString('zh-CN', { hour12: false }) : '等待采样' }}</p>
           <div v-if="mode === 'api' && current?.output?.increment_id !== 'increment_002_fire_smoke' && current?.output?.statistics.length" class="simple-counts">
             <div v-for="metric in current.output.statistics.filter(m => m.display !== false)" :key="metric.key" class="count-row">
               <span>{{ metric.name }}</span><strong>{{ metric.value }}<small>{{ metric.unit }}</small></strong>
@@ -593,7 +597,7 @@ function onMediaError() {
           </div>
         </section>
       </aside>
-      <SnapshotPanel :source="source" :increments="increments" :snapshots="current?.snapshots" :display="current?.display" />
+      <SnapshotPanel :source="source" :increments="increments" :snapshots="current?.snapshots" :outputs="current?.outputs" :status="current?.status" :display="current?.display" />
     </main>
 
     <div v-if="toast" class="toast" role="status"><Info :size="17" />{{ toast }}<button class="icon-button" aria-label="关闭提示" @click="toast = ''"><X :size="14" /></button></div>
@@ -612,14 +616,23 @@ function onMediaError() {
               <div v-for="(zone,i) in current.draft.dangerArea.regions" :key="i" class="zone-edit-toolbar"><input v-model="zone.name" maxlength="80" :disabled="locked" aria-label="危险区名称" /><button :disabled="locked" @click="current.draft.dangerArea.regions.splice(i,1)">删除</button></div>
               <h4 class="danger-zone-step">3. 检测阈值</h4>
             </template>
-            <div class="field-top threshold-label"><label for="threshold">{{ mode === 'api' && current.draft.incrementId === 'increment_001_ppe' ? '安全帽 / 安全服检测阈值' : current.draft.incrementId === 'increment_002_fire_smoke' ? '明火检测阈值' : '置信度阈值' }}</label><output for="threshold">{{ current.draft.threshold.toFixed(2) }}</output></div><input id="threshold" v-model.number="current.draft.threshold" class="threshold-slider" type="range" min="0.1" max="0.99" step="0.01" :disabled="locked" /><div class="range-labels"><span>更高召回</span><span>更高置信度</span></div>
-            <div class="parameter-row"><div><label for="fps">{{ mode === 'api' ? '播放上限' : '分析频率' }} <span>帧/秒</span></label><input id="fps" v-model.number="current.draft.sampleFps" type="number" min="1" max="25" step="1" :disabled="locked" /></div><div v-if="mode === 'mock'"><label for="duration">持续确认 <span>秒</span></label><input id="duration" v-model.number="current.draft.duration" type="number" min="0" max="60" step="0.5" :disabled="locked" /></div><div v-else><label>处理方式</label><div class="static-parameter">{{ current.draft.incrementId === 'increment_002_fire_smoke' ? '采样检测 + 时间确认' : current.draft.incrementId === 'increment_003_danger_area' ? '逐帧跟踪 + 入区确认' : '单帧独立检测' }}</div></div></div>
+            <div class="field-top threshold-label"><label for="threshold">{{ mode === 'api' && current.draft.incrementId === 'increment_001_ppe' ? '安全帽 / 背心检测阈值' : current.draft.incrementId === 'increment_002_fire_smoke' ? '明火检测阈值' : '置信度阈值' }}</label><output for="threshold">{{ current.draft.threshold.toFixed(2) }}</output></div><input id="threshold" v-model.number="current.draft.threshold" class="threshold-slider" type="range" min="0.1" max="0.99" step="0.01" :disabled="locked" /><div class="range-labels"><span>更高召回</span><span>更高置信度</span></div>
+            <div class="parameter-row"><div><label for="fps">{{ mode === 'api' ? '播放上限' : '分析频率' }} <span>帧/秒</span></label><input id="fps" v-model.number="current.draft.sampleFps" type="number" min="1" max="25" step="1" :disabled="locked" /></div><div v-if="mode === 'mock'"><label for="duration">持续确认 <span>秒</span></label><input id="duration" v-model.number="current.draft.duration" type="number" min="0" max="60" step="0.5" :disabled="locked" /></div><div v-else><label>处理方式</label><div class="static-parameter">{{ current.draft.incrementId === 'increment_002_fire_smoke' ? '采样检测 + 时间确认' : current.draft.incrementId === 'increment_003_danger_area' ? '逐帧跟踪 + 入区确认' : '定期抽帧巡检' }}</div></div></div>
             <label v-if="source?.kind === 'file'" class="loop-option"><input v-model="source.loop" type="checkbox" :disabled="locked" />视频循环分析<small>每轮重新分析，直到手动停止。</small></label>
             <div v-if="mode === 'api' && current.draft.incrementId === 'increment_001_ppe'" class="algorithm-settings">
               <label class="algorithm-field" for="person-confidence">人员检测阈值<input id="person-confidence" v-model.number="current.draft.personConfidence" type="number" min="0.01" max="0.99" step="0.01" :disabled="locked" /></label>
-              <label class="algorithm-field" for="snapshot-interval">快照统计间隔（秒）<input id="snapshot-interval" v-model.number="current.draft.snapshotInterval" type="number" min="0" max="3600" step="0.5" :disabled="locked" /><small>默认5秒；0表示逐帧独立检测。间隔不影响连续播放。</small></label>
+              <div class="algorithm-grid">
+                <label class="algorithm-field" for="inspection-interval">巡检周期（秒）<input id="inspection-interval" v-model.number="current.draft.inspectionInterval" type="number" min="3" max="3600" step="any" :disabled="locked" /></label>
+                <label class="algorithm-field" for="inspection-window">采样窗口（秒）<input id="inspection-window" v-model.number="current.draft.inspectionWindow" type="number" min="1" max="15" step="any" :disabled="locked" /></label>
+                <label class="algorithm-field" for="inspection-samples">每次采样（帧）<input id="inspection-samples" v-model.number="current.draft.inspectionSamples" type="number" min="8" max="60" step="1" :disabled="locked" /></label>
+                <label class="algorithm-field" for="vest-review">背心复核<select id="vest-review" v-model="current.draft.vestReview" :disabled="locked">
+                  <option value="auto">自动（ZA_3）</option><option value="base">关闭</option><option value="review">强制启用</option>
+                </select></label>
+              </div>
+              <p class="count-caption">默认每 60 秒独立巡检一次，在周期开始的 3 秒内等间隔抽取 15 帧。至少采到 8 帧，且最后一个采样时段有画面，才计入汇总。背心复核仅适用于 ZA_3 同机位。</p>
+              <p v-if="inspectionIssue" class="review-error" role="alert">{{ inspectionIssue }}</p>
               <button class="text-button" :disabled="locked" @click="w.resetAlgorithmSettings">恢复算法默认值</button>
-              <p class="algorithm-note">仅统计不规范着装人数：同一人员的安全帽和安全服两项都未检出才计入；任意一项检出即不计入。仅显示不规范着装人员的全身框，不显示装备框及其他人员框。每次采样独立判断，无跨帧跟踪或人员去重。画面连续播放，统计按间隔更新；同时启用其他增量时，非采样帧不叠加旧人员框。连续视频导出仍逐帧独立检测。</p>
+              <p class="algorithm-note">每次巡检统计最后一张采样图中检测区域内的人员，结合多帧判断着装。确认未戴安全帽或未穿反光背心即计违规，同一人两项均缺只计 1 人。证据不足列为待确认。连续播放和导出时只在巡检完成帧标记违规人员。单图仅供预览。</p>
             </div>
             <div v-if="current.draft.incrementId === 'increment_003_danger_area' && current.draft.dangerArea" class="algorithm-settings">
               <h4>其他参数</h4>
@@ -655,7 +668,7 @@ function onMediaError() {
     <ViolationReview ref="violationReview" :base-url="baseUrl" :display="current?.display" />
     <dialog ref="sourceDialog" class="modal source-config-modal" @close="sourceEditorOpen = false"><form @submit.prevent="saveSource"><div class="modal-heading"><h2>{{ editorId ? '编辑输入源' : '添加输入源' }}</h2><button type="button" class="icon-button" aria-label="关闭输入源设置" @click="sourceDialog?.close()"><X :size="18" /></button></div>
       <label class="modal-label" for="input-name">输入源名称</label><input id="input-name" v-model="editorName" maxlength="80" required />
-      <label class="modal-label" for="source-code">源编号（保存目录）</label><input id="source-code" v-model="editorCode" maxlength="64" placeholder="留空自动生成，例如 source_001" /><label class="loop-option"><input v-model="editorRecording" type="checkbox" />自动保存增量1 / 增量3违规记录</label><p class="modal-hint">增量2暂不记录。时间OCR读取完整画面上方20%区域，独立于检测ROI。</p>
+      <label class="modal-label" for="source-code">源编号（保存目录）</label><input id="source-code" v-model="editorCode" maxlength="64" placeholder="留空自动生成，例如 source_001" /><label class="loop-option"><input v-model="editorRecording" type="checkbox" />自动保存增量1巡检和增量3违规记录</label><p class="modal-hint">增量1每次巡检保存统计，确认违规时另存图片。关闭后不保存巡检历史和违规证据。增量2暂不记录。OCR 读取完整画面顶部 20% 区域。</p>
       <label class="modal-label" for="input-kind">输入类型</label><select id="input-kind" v-model="editorKind" @change="changeEditorKind"><option value="file">视频文件</option><option value="camera">摄像头</option></select>
       <template v-if="editorKind === 'camera'"><label class="modal-label">接入方式</label><select v-model="editorCameraMode"><option value="url">粘贴 RTSP URL 地址</option><option value="list">选择已配置或本机摄像头</option></select><template v-if="editorCameraMode === 'url'"><label class="modal-label" for="stream-url">RTSP URL 视频地址</label><input id="stream-url" v-model="editorStreamUrl" type="url" autocomplete="off" placeholder="rtsp://用户名:密码@录像机IP:554/Streaming/Channels/102" /><p class="modal-hint">填写包含设备IP、端口和通道路径的完整RTSP URL；需要认证时包含账号密码，特殊字符需URL编码。由后端通过TCP取流，保存后可预览并开始分析。</p></template><template v-else><label class="modal-label" for="input-content">选择摄像头</label><select id="input-content" v-model="editorContent"><option value="" disabled>请选择摄像头</option><option v-for="asset in editorAssets" :key="asset.id" :value="asset.id">{{asset.name}}</option></select><button type="button" class="text-button" :disabled="loading || mode !== 'api'" @click="refreshEditorCameras">刷新网络摄像头</button><button type="button" class="text-button" :disabled="detectingCamera || mode !== 'api'" @click="detectEditorCameras">{{detectingCamera ? '正在检测…' : '检测本机摄像头'}}</button><p v-if="cameraMessage" class="modal-hint" role="status">{{cameraMessage}}</p><p class="modal-hint">网络摄像头从后端配置加载；本机摄像头需单独检测。请先连接真实后端，再刷新网络摄像头。</p></template></template>
       <div v-if="editorKind === 'file'" class="editor-upload"><span>视频文件</span><div class="editor-file-picker"><button type="button" class="secondary-button" @click="chooseEditorVideo">选择文件</button><span class="editor-file-name" aria-live="polite">{{ editorFileName || '未选择文件' }}</span></div><input ref="editorFileInput" hidden tabindex="-1" type="file" accept="video/*,.mkv,.avi,.mov" aria-label="导入输入源视频" @change="importEditorFile" /></div>

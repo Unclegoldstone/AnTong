@@ -15,7 +15,7 @@ from common.config import DATA, ROOT
 from runtime.configuration import ConfigurationStore
 from runtime.violation_store import ViolationStore
 from runtime.speakers import speakers
-from common.schemas import TaskRequest
+from common.schemas import IncrementOutput, TaskRequest
 from runtime.services import default_registry
 from runtime.network_camera import NetworkCamera, camera_config
 
@@ -43,6 +43,7 @@ class Task:
         self.done = threading.Event()
         self.wake = threading.Event()
         self.latest_packet = None
+        self.latest_inspection = None
         self.packet_serial = 0
         self.force_snapshot = False
         self.model_versions = {}
@@ -217,6 +218,11 @@ class TaskManager:
                             break
                         with task.lock:
                             task.latest_packet = packet
+                            ppe = task.outputs.get('increment_001_ppe')
+                            if ppe and ppe['sampled'] and (ppe.get('inspection') or {}).get('status') == 'completed':
+                                # 慢客户端可能跳过完成帧。每路仅暂存最近一张已编码的巡检图。
+                                task.latest_inspection = dict(output=ppe, width=packet['width'], height=packet['height'],
+                                                              image_base64=packet['image_base64'])
                             task.packet_serial += 1
                 if idle:
                     task.wake.wait(.2)
@@ -332,7 +338,22 @@ class TaskManager:
             cap.release()
             raise
 
+    def close_partial_inspection(self, task, next_start=None):
+        # 停止、跳转、循环或断流跨过整个窗口时，保留未完成记录，不伪造零人次。
+        data = task.outputs.get('increment_001_ppe')
+        progress = data and data.get('inspection')
+        if not progress or progress['status'] != 'collecting' or progress['window_start_ms'] == next_start:
+            return
+        progress['status'] = 'incomplete'
+        if task.request.record_violations and not task.force_snapshot:
+            now = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec='milliseconds')
+            try:
+                self.evidence.save(task, None, [IncrementOutput.model_validate(data)], task.media_timestamp_ms, now)
+            except Exception as exc:
+                task.recording_error = f'巡检记录保存失败：{exc}'
+
     def archive_segment(self, task, reason):
+        self.close_partial_inspection(task)
         self.registry.finish(task, reason)
         # 停止可能丢弃正在编码的画面，已确认并落盘的告警仍须体现在最终累计中。
         totals = {f"{kind}_alarm_events": value for kind, value in task.alarm_counts.items()}
@@ -380,6 +401,7 @@ class TaskManager:
             task.media_frame_index, task.media_timestamp_ms = pending[1], pending[2]
             task.last, task.outputs = None, {}
             task.latest_packet = None
+            task.latest_inspection = None
             task.packet_serial += 1
         return {"type": "seeked", "task_id": task.id, "seek_seq": seek_seq,
                 "alarm_records": list(task.alarm_records),
@@ -389,7 +411,7 @@ class TaskManager:
     @staticmethod
     def snapshot_interval(task):
         algorithms = task.request.selected_algorithms()
-        return algorithms[0].snapshotInterval if len(algorithms)==1 and algorithms[0].incrementId=='increment_001_ppe' else 0
+        return algorithms[0].inspectionInterval if len(algorithms)==1 and algorithms[0].incrementId=='increment_001_ppe' else 0
 
     def next_frame(self, task):
         with task.processing_lock:
@@ -444,6 +466,7 @@ class TaskManager:
             task.segment_frames = 0
             task.segment_start_ms = media_ms
             task.outputs = {}
+            task.latest_inspection = None
         task.next_media_frame = index + 1
         timestamp = task.frames / task.metadata["fps"] * 1000
         return self.process_frame(task, frame, timestamp, media_ms, index)
@@ -526,6 +549,8 @@ class TaskManager:
             output.cycle_index = task.cycle_index
             output.media_timestamp_ms = media_timestamp
             output.segment_index = task.segment_index
+            if output.inspection:
+                self.close_partial_inspection(task, output.inspection['window_start_ms'])
             if output.increment_id == "increment_001_ppe" and output.sampled:
                 output.sample_media_timestamp_ms = media_timestamp
                 output.sampled_at = occurred_at
@@ -541,7 +566,7 @@ class TaskManager:
             try:
                 saved = self.evidence.save(task,frame,results,media_timestamp,occurred_at)
                 task.violation_records += len(saved)
-                if saved:
+                if saved or any(r.inspection and r.inspection['status'] in ('completed', 'incomplete') for r in results):
                     task.recording_error = None
             except Exception as exc:
                 # 推理继续，但前端必须明确提示证据保存失败。

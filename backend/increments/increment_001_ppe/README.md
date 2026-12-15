@@ -1,46 +1,66 @@
-# 增量 1：不规范着装单帧快照检测（3.0.0）
+# 增量 1 · 安全帽和反光背心定期巡检（4.0.0）
 
-## 方法与输出
+本增量在一个短采样窗口内关联人员，分别核实安全帽和反光背心。只要确认缺少其中一项，就把该人计入本轮违规人数。反光背心对应 `Safety Vest`，不能据此判断任意厂服是否符合要求。
 
-YOLO11s 检测当前图像中的人员，人员框外扩后由 best.pt 检测安全帽及安全服证据，并将证据关联到唯一人员。每次推理独立判断，不使用 ByteTrack、跨帧状态确认、身份去重或违规累计。
+## 运行与采样
 
-对每个检测到的人员独立判断：只要归属于该人的 `Hardhat` 或 `Safety Vest` 正类证据任意一项通过检测阈值，就不计为不规范着装；两项均未检出才计入。不要求同时出现 `NO-Hardhat` 和 `NO-Safety Vest`，负类或正负冲突不覆盖已经检出的正类。
+在[后端](../../README.md)启动服务，通过页面选择增量 1，或在任务的 `increment_001_ppe` 设置中指定下列参数。实际入口为 `increments.increment_001_ppe.inference.PPEDetector`。各任务共享推理模型，分别持有会话和窗口状态。
 
-| 安全帽检出 | 安全服检出 | 不规范着装 |
-| --- | --- | --- |
-| 是 | 是 | 否 |
-| 是 | 否 | 否 |
-| 否 | 是 | 否 |
-| 否 | 否 | 是 |
+```json
+{
+  "incrementId": "increment_001_ppe",
+  "threshold": 0.25,
+  "inspectionInterval": 60,
+  "inspectionWindow": 3,
+  "inspectionSamples": 15,
+  "personConfidence": 0.10,
+  "vestReview": "auto"
+}
+```
 
-唯一统计为 `improper_attire`（不规范着装人数）。`annotations` 仅包含这些人员的完整人物框，类别为 `improper_attire`、标签“不规范着装”、等级 `warning`；不输出正常人员框和装备框。框坐标仍归一化到完整原图，`target_id` 为空，不提供持续身份。
+`schedule.py` 从第一帧时间开始计时。默认每 60 秒把前 3 秒均分为 15 段，每段最多取一帧，丢帧不重复补票。只有最后一个时段采到画面且总共采到至少 8 帧，才完成本轮。跳转、循环重播或进入下一轮都不继承上一轮人员的票数。
 
-这是“未检出”的业务规则：原先无证据、目标过小未做装备裁剪、遮挡或边缘截断等情况，如果没有检出任一正类，也会计入。`attributes.helmet/vest=false` 表示没有对应正类检出，不表示人工确认未穿戴。最小人物高度仍用于决定是否进行装备裁剪推理，不再作为“未知则不计入”的豁免。
+配置项范围、导出及留档路径见[巡检与 ROI](../../../docs/snapshot-and-roi.md)。旧参数 `snapshotInterval` 不再控制定期巡检。单图可作预览，不能代替多帧巡检。
 
-安全服继续使用原权重中的 `Safety Vest`，表示安全背心/反光衣，不等同于识别任意款式工作服。模型权重未修改，本次只更新组合判定和输出策略。
+## 从图像到判定
 
+1. 运行时先裁剪输入源的矩形 ROI，默认使用全帧。`pipeline.py` 用 YOLO11s 检测人员，再在外扩的人员图像上用 `best.pt` 检测装备，并检查证据属于哪个人。安全帽和背心分别接受穿戴与未穿戴证据。单纯未检出装备不产生未穿戴票。
+2. `visibility.py` 分别估算头部和上身区域被其他人员框覆盖的比例。采用覆盖面积的并集，达到 40% 时将该部位视为可能被遮挡。人框高度不足 120 像素或距任一边界不超过 2 像素时，两项均不投票。遮挡或复核后仍有证据冲突时，受影响部位不投票。该方法无法判断人员的前后顺序。
+3. `vest_review.py` 用本地 MobileNetV3 Small 特征、颜色分布和 `vest_za3.npz` 复核背心。强穿戴证据可以纠正原有未穿票，复核结果不确定时会阻止可疑的未穿票。分类器不能单独产生未穿票。`vestReview=auto` 仅在输入源名称、编号或原文件名去掉后缀后等于 `ZA_3` 时启用，忽略大小写。`base` 关闭复核，`review` 强制启用。该分类器针对特定机位，移到其他机位前需核验。
+4. `inspection.py` 对相邻采样的人员框做双向匹配。分数为上次位置 IoU 的 40% 加上运动预测位置 IoU 的 60%。双方须互为最佳，分数至少 0.30，且领先次选至少 0.12。失配、人员框丢失或两次采样相隔超过 2.5 倍计划间隔时，新轨迹重新计票。局部轨迹编号不用于跨轮身份识别。
+5. 每人每件装备独立累计。至少 8 张有效票、同向比例至少 90%、最近有效票同向，且无置信度达到 0.75 的反向票，才给出结论。末帧普通装备漏检可以参考本轮同轨迹的历史票。末帧质量不达标或部位被遮挡时强制该项为未知。阈值见 `config.yaml` 的 `min_person_height`、`max_part_overlap`、`min_votes`、`vote_ratio`、`strong_conflict` 等字段。
 
-## 调用与调度
+## 结果和计数
 
-统一入口：`increments.increment_001_ppe.inference.PPEDetector`。共享模型实例，任务分别调用 `create_session(settings)`、`infer(...)`、`finish_session(...)`。会话保留配置和采样缓存，不保留人员轨迹。直接调用 infer 每次都真正推理；采样间隔由 runtime 调度。
+只统计最后一次采样在 ROI 内检测到的人员，包括小目标和无法确定穿戴情况的人。窗口中途经过、末帧已经离开或漏检的人员不计入。多个窗口汇总为人次。
 
-`settings.snapshotInterval` 默认 5 秒，可设 0–3600 秒，0 表示逐帧独立检测。仅选择本增量时，录像仍逐帧解码播放、摄像头持续发送画面，只有模型推理按间隔执行。与其他增量同用时，其他增量照常处理，本增量只在采样时推理；两次采样间保留最近统计及采样时间，不在新画面上叠加旧人员框。视频导出独立处理每一帧，不受预览采样间隔限制。
+| 统计字段 | 含义 |
+| --- | --- |
+| `total_people` | 末帧人员总数 |
+| `compliant` | 两项都确认穿戴 |
+| `improper_attire` | 至少一项确认缺失，同一人只计一次 |
+| `unknown` | 尚无确认缺失项，且至少一项未知 |
+| `no_helmet` | 确认未戴安全帽，包含两项均缺的人 |
+| `no_vest` | 确认未穿背心，包含两项均缺的人 |
+| `both_missing` | 确认两项均缺 |
 
-每个输入源独立配置 ROI，默认全帧。runtime 在送入任意已选增量前真正裁剪图像，推理后将标记映射回完整画面。更改 ROI 后下一次任务生效；运行中请先停止该输入源。
+应满足 `total_people = compliant + improper_attire + unknown` 和 `improper_attire = no_helmet + no_vest - both_missing`。一轮采够 8 帧仍有可能全部待确认，每件装备需要独立满足有效票数门槛。
+
+巡检完成帧的 `annotations` 只标出确认违规人员，框归一化到完整原图。`attributes.helmet` 与 `attributes.vest` 中 `true` 表示确认穿戴，`false` 表示确认缺失，`null` 表示待确认。其他帧不沿用违规框，读取新结论时应检查 `inspection.status`。
 
 ## 来源与许可记录
 
-上游：https://github.com/snehilsanyal/Construction-Site-Safety-PPE-Detection 。本地基线提交 `19b73225e5c9b653d4101d4723e591f3e6cae615`。权重来源、版本和校验见 `weights/manifest.json`；`upstream/README.original.md` 保留原说明，`upstream/tracking-method.json` 仅保留历史适配来源记录，当前不运行其中的跟踪方法。原目录未提供独立 LICENSE；本次适配不增授模型、数据或框架商用权利。
+上游：https://github.com/snehilsanyal/Construction-Site-Safety-PPE-Detection 。本地基线提交 `19b73225e5c9b653d4101d4723e591f3e6cae615`。权重来源、版本和校验见 `weights/manifest.json`。`upstream/README.original.md` 保留原说明，`upstream/tracking-method.json` 仅保留历史适配来源记录，当前不运行其中的跟踪方法。原目录未提供独立 LICENSE。本次适配不增授模型、数据或框架商用权利。
 
-本增量没有复制训练数据、GUI、示例视频或历史结果；上游目录未修改。
+本增量没有复制训练数据、GUI、示例视频或历史结果。上游目录未修改。
 
 ## 测试
 
-在 backend 目录执行：
+在 backend 目录执行以下测试。
 
 ```powershell
 python -m unittest discover -s increments/increment_001_ppe/tests -v
 python -m unittest discover -s tests -v
 ```
 
-覆盖正类组合真值表、无证据与负类、冲突、小目标与边缘目标、唯一人员关联、ROI 真裁剪与坐标回映、共享模型和独立会话。外部实际视频可单独用于验收，不放入本增量目录。
+`tests/test_inspection.py` 覆盖票数门槛、反向证据、遮挡、交叉失配、变速采样和窗口内计数等情况。现场误报率和漏检率需通过人工复核实际视频评估。

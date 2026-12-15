@@ -1,8 +1,16 @@
 import type { AlarmRecord, Box, Settings, Source, Stats, Metric, TrackerSettings, ConfirmationSettings, FireSmokeSettings, DisplaySettings, DangerAreaSettings } from './types'
 
-// 兼容之前保存的摄像头设置；每次返回独立参数对象。
-export function normalizeSettings(s: Settings): Settings & { personConfidence: number; tracker: TrackerSettings; confirmation: ConfirmationSettings; snapshotInterval: number; fireSmoke: FireSmokeSettings; dangerArea: DangerAreaSettings } {
-  return { ...s, dangerArea: { model: 'yolo11m', regions: [], confirm: .5, recover: 1, lost: 1, cooldown: 3, ...s.dangerArea }, snapshotInterval: s.snapshotInterval ?? 5, fireSmoke: { interval: .2, fire_window: 2, fire_ratio: .4, smoke_confidence: .35, fire_fast_confidence: .5, smoke_window: 3, smoke_ratio: .7, end_after: 5, ...s.fireSmoke }, personConfidence: s.personConfidence ?? .1,
+export const inspectionDefaults = { inspectionInterval: 60, inspectionWindow: 3, inspectionSamples: 15, vestReview: 'auto' } as const
+
+// 旧快照间隔控制单帧检测。已有输入源也从标准巡检周期开始，避免意外高频推理。
+export function normalizeSettings(s: Settings): Settings & { personConfidence: number; tracker: TrackerSettings; confirmation: ConfirmationSettings; inspectionInterval: number; inspectionWindow: number; inspectionSamples: number; fireSmoke: FireSmokeSettings; dangerArea: DangerAreaSettings } {
+  const { snapshotInterval: _legacy, ...rest } = s
+  return { ...rest,
+    inspectionInterval: s.inspectionInterval ?? inspectionDefaults.inspectionInterval,
+    inspectionWindow: s.inspectionWindow ?? inspectionDefaults.inspectionWindow,
+    inspectionSamples: s.inspectionSamples ?? inspectionDefaults.inspectionSamples,
+    vestReview: s.vestReview ?? inspectionDefaults.vestReview,
+    dangerArea: { model: 'yolo11m', regions: [], confirm: .5, recover: 1, lost: 1, cooldown: 3, ...s.dangerArea }, fireSmoke: { interval: .2, fire_window: 2, fire_ratio: .4, smoke_confidence: .35, fire_fast_confidence: .5, smoke_window: 3, smoke_ratio: .7, end_after: 5, ...s.fireSmoke }, personConfidence: s.personConfidence ?? .1,
     tracker: { track_high_thresh: .25, track_low_thresh: .1, new_track_thresh: .25, track_buffer: 30, match_thresh: .8, fuse_score: true, ...s.tracker },
     confirmation: { window: 1, min_samples: 3, ratio: .8, min_span: .3, stale: 1.5, lost_timeout: 2, ...s.confirmation },
   }
@@ -20,8 +28,16 @@ export function validateSettings(s: Settings, requiresRegion = false): string | 
   if (!Number.isInteger(s.sampleFps) || s.sampleFps < 1 || s.sampleFps > 25) return '分析频率应为 1 至 25 的整数'
   if (!Number.isFinite(s.duration) || s.duration < 0 || s.duration > 60) return '持续确认时间应在 0 至 60 秒之间'
   const config = normalizeSettings(s)
-  if (!Number.isFinite(config.snapshotInterval) || config.snapshotInterval < 0 || config.snapshotInterval > 3600) return '快照间隔应在 0～3600 秒之间'
   const inRange = (v: number, min: number, max: number) => Number.isFinite(v) && v >= min && v <= max
+  if (s.incrementId === 'increment_001_ppe') {
+    const { inspectionInterval: interval, inspectionWindow: window, inspectionSamples: samples } = config
+    if (!inRange(interval, 3, 3600)) return '巡检周期应为 3 至 3600 秒'
+    if (!inRange(window, 1, 15)) return '采样窗口应为 1 至 15 秒'
+    if (interval < window) return '巡检周期不能小于采样窗口'
+    if (!Number.isInteger(samples) || !inRange(samples, 8, 60)) return '每次采样帧数应为 8 至 60 的整数'
+    if (samples > 15 * window) return '采样频率不能超过每秒 15 帧，请减少帧数或延长采样窗口'
+    if (!['auto', 'base', 'review'].includes(config.vestReview ?? '')) return '请选择反光背心复核方式'
+  }
   if (!inRange(config.personConfidence, .01, .99)) return '人员检测阈值应在 0.01 至 0.99 之间'
   const f = config.fireSmoke
   if (!inRange(f.smoke_confidence, .1, .99) || !inRange(f.fire_fast_confidence, .1, 1)) return '烟雾检测阈值或明火快速告警阈值无效'
@@ -83,8 +99,13 @@ export function csvCell(value: unknown): string {
   return `"${text.replaceAll('"', '""')}"`
 }
 export function statsCsv(source: Source, increment: string, stats: Stats, mode: string, metrics: Metric[] = []): string {
+  const inspection = metrics.some(m => m.key === 'improper_attire') && metrics.some(m => m.key === 'total_people')
+  const scope = (metric: Metric) => {
+    if (inspection) return '本次巡检'
+    return metric.scope === 'task_total' ? '任务级' : metric.scope === 'cycle_total' ? '本轮' : metric.scope === 'segment_total' ? '本片段' : '当前帧'
+  }
   return '\uFEFF' + [
-    ['输入源', '模型增量', '模式', '当前数量', '累计人数', '事件数', '已分析帧', '更新时间', ...metrics.map(m => m.name + '（' + m.unit + ' / ' + (m.scope === 'task_total' ? '任务级' : m.scope === 'cycle_total' ? '本轮' : m.scope === 'segment_total' ? '本片段' : '当前帧') + '）')],
+    ['输入源', '模型增量', '模式', inspection ? '本次巡检违规人数' : '当前数量', '累计人数', '事件数', '已分析帧', '更新时间', ...metrics.map(m => m.name + '（' + m.unit + ' / ' + scope(m) + '）')],
     [source.name, increment, mode, stats.current, stats.total ?? '未提供', stats.events ?? '未提供', stats.frames, stats.updatedAt ?? '尚无结果', ...metrics.map(m => m.value)],
   ].map(row => row.map(csvCell).join(',')).join('\r\n')
 }

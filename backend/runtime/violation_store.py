@@ -3,6 +3,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,8 @@ from common.time_ocr import TimestampOCR, parse_overlay_time
 
 TZ = timezone(timedelta(hours=8))
 STATUSES = {'pending', 'confirmed', 'false_positive'}
+PPE = 'increment_001_ppe'
+COUNTS = ('total_people', 'compliant', 'improper_attire', 'unknown', 'no_helmet', 'no_vest', 'both_missing')
 
 
 def safe_code(value):
@@ -29,7 +32,10 @@ def triggers(output):
     if output.increment_id == 'increment_003_danger_area':
         return ['intrusion'] if any(a.kind == 'intrusion' for a in output.alarms) else []
     values = {m.key: m.value for m in output.statistics}
-    if output.increment_id == 'increment_001_ppe':
+    if output.increment_id == PPE:
+        inspection = getattr(output, 'inspection', None)
+        if inspection and inspection.get('status') != 'completed':
+            return []
         return ['improper_attire'] if values.get('improper_attire', 0) > 0 else []
     return []
 
@@ -46,7 +52,13 @@ class ViolationStore:
                 id TEXT PRIMARY KEY, source_code TEXT, source_name TEXT, date TEXT, increment_id TEXT,
                 status TEXT, saved_at TEXT, categories TEXT, metadata_path TEXT UNIQUE)''')
             db.execute('CREATE INDEX IF NOT EXISTS records_filter ON records(source_code,date,increment_id,status,saved_at)')
-            empty = db.execute('SELECT COUNT(*) FROM records').fetchone()[0] == 0
+            db.execute('''CREATE TABLE IF NOT EXISTS inspections (
+                id TEXT PRIMARY KEY, source_code TEXT, date TEXT, task_id TEXT, saved_at TEXT,
+                completed INTEGER, summary TEXT NOT NULL)''')
+            db.execute('CREATE INDEX IF NOT EXISTS inspection_filter ON inspections(source_code,date,saved_at)')
+            db.execute('CREATE INDEX IF NOT EXISTS inspection_tasks ON inspections(task_id,saved_at)')
+            empty = not db.execute('SELECT 1 FROM records LIMIT 1').fetchone() and not db.execute(
+                'SELECT 1 FROM inspections LIMIT 1').fetchone()
         if empty:
             self.rebuild_index()
 
@@ -70,15 +82,27 @@ class ViolationStore:
         db.execute('INSERT OR REPLACE INTO records VALUES (?,?,?,?,?,?,?,?,?)',
             (record['id'], record['source_code'], record['source_name'], record['date'], record['increment_id'],
              record['review']['status'], record['saved_at'], json.dumps(record['categories']), str(path.relative_to(self.root))))
+        if record.get('inspection_summary'):
+            self._index_inspection(db, record['inspection_summary'])
+
+    @staticmethod
+    def _index_inspection(db, item):
+        db.execute('INSERT OR REPLACE INTO inspections VALUES (?,?,?,?,?,?,?)',
+            (item['id'], item['source_code'], item['date'], item['task_id'], item['saved_at'],
+             int(item['inspection']['status'] == 'completed'), json.dumps(item, ensure_ascii=False)))
 
     def rebuild_index(self):
         with self.lock, self.connect() as db:
             for path in self.root.glob('*/*/*/*.json'):
                 try:
                     record = json.loads(path.read_text(encoding='utf-8'))
-                    if self.contained(record['image_path']).is_file():
+                    if not isinstance(record, dict):
+                        continue
+                    if record.get('record_type') == 'ppe_inspection':
+                        self._index_inspection(db, record)
+                    elif self.contained(record['image_path']).is_file():
                         self.index(db, record, path)
-                except (ValueError, KeyError, OSError):
+                except (TypeError, ValueError, KeyError, OSError):
                     continue
 
     @staticmethod
@@ -90,7 +114,89 @@ class ViolationStore:
         finally:
             temporary.unlink(missing_ok=True)
 
+    @staticmethod
+    def _inspection(task, output, source_code, media_ms, occurred_at):
+        inspection = getattr(output, 'inspection', None) or {}
+        status = inspection.get('status')
+        if status not in ('completed', 'incomplete') or (status == 'completed' and not output.sampled):
+            return None
+        counts = None
+        if status == 'completed':
+            values = {m.key:m.value for m in output.statistics}
+            counts = {key:values[key] for key in COUNTS}
+            if (min(counts.values()) < 0 or
+                    counts['total_people'] != counts['improper_attire'] + counts['unknown'] + counts['compliant'] or
+                    counts['improper_attire'] != counts['no_helmet'] + counts['no_vest'] - counts['both_missing'] or
+                    counts['both_missing'] > min(counts['no_helmet'], counts['no_vest'])):
+                raise ValueError('巡检统计与人数不一致')
+        # 跳转、循环和不同任务各有自己的窗口。重复接收同一轮结果时幂等。
+        start = inspection.get('window_start_ms')
+        key = [task.id, task.cycle_index, task.segment_index,
+               float(start if start is not None else output.timestamp_ms)]
+        identity = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:32]
+        return {'record_type':'ppe_inspection', 'id':identity, 'task_id':task.id,
+            'source_code':source_code, 'source_name':task.request.source_name or source_code,
+            'source_type':task.request.source_type, 'source_id':task.request.source_id, 'input_id':task.request.input_id,
+            'date':occurred_at[:10], 'saved_at':occurred_at, 'frame_id':output.frame_id,
+            'cycle_index':task.cycle_index, 'segment_index':task.segment_index,
+            'video_seconds':media_ms/1000 if task.request.source_type=='file' else None,
+            'inspection':inspection, 'statistics':counts, 'violation_id':None}
+
+    def _ppe_images(self, path, frame, record, output, created):
+        """从同一张代表帧生成带框全景和人员裁剪。原始图继续供前端独立叠加。"""
+        def write(name, image):
+            dest = path.with_name(path.stem + name + '.jpg')
+            ok, encoded = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            if not ok:
+                raise ValueError('巡检证据编码失败')
+            with dest.open('xb') as file:
+                created.append(dest)
+                file.write(encoded.tobytes())
+            return str(dest.relative_to(self.root))
+
+        people = []
+        h, w = frame.shape[:2]
+        overview = frame.copy()
+        if len(output.annotations) != record['inspection_summary']['statistics']['improper_attire']:
+            raise ValueError('巡检违规人数与证据框不一致')
+        for index, box in enumerate(output.annotations):
+            x, y, r, b = box.coordinates
+            left, top = max(0, math.floor(x*w)), max(0, math.floor(y*h))
+            right, bottom = min(w, math.ceil(r*w)), min(h, math.ceil(b*h))
+            if left >= right or top >= bottom:
+                raise ValueError('违规人员裁剪框无效')
+            crop = frame[top:bottom, left:right]
+            people.append({'image_path':write(f'_person_{index+1:02d}', crop),
+                           'target_id':box.target_id, 'annotation_id':box.id,
+                           'helmet':box.attributes.get('helmet'), 'vest':box.attributes.get('vest')})
+            cv2.rectangle(overview,(left,top),(right-1,bottom-1),(22,30,225),max(2, w//800))
+            cv2.putText(overview, f'#{index+1}', (left, max(16, top-4)), cv2.FONT_HERSHEY_SIMPLEX,
+                        max(.55, w/3200), (22,30,225), 2, cv2.LINE_AA)
+        record.update(overview_path=write('_overview', overview), person_images=people)
+
     def save(self, task, frame, outputs, media_ms, occurred_at):
+        summary = None
+        ppe = next((out for out in outputs if out.increment_id == PPE), None)
+        if ppe is not None and getattr(ppe, 'inspection', None):
+            if not task.request.record_violations or getattr(task, 'force_snapshot', False):
+                return []
+            source_code = safe_code(task.request.source_code or task.request.input_id or task.request.source_id)
+            summary = self._inspection(task, ppe, source_code, media_ms, occurred_at)
+        if summary:
+            with self.lock, self.connect() as db:
+                if db.execute('SELECT 1 FROM inspections WHERE id=?', (summary['id'],)).fetchone():
+                    outputs = [out for out in outputs if out is not ppe]
+                    summary = None
+                elif not triggers(ppe):
+                    # 正常、未知或未完成的巡检只落统计，禁止调用 OCR 或保存图片。
+                    path = self.contained(f"{source_code}/{summary['date']}/inspections/{summary['id']}.json")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    self.atomic_json(path, summary)
+                    self._index_inspection(db, summary)
+                    summary = None
+        return self._save_violations(task, frame, outputs, media_ms, occurred_at, summary)
+
+    def _save_violations(self, task, frame, outputs, media_ms, occurred_at, summary):
         candidates = [(out, triggers(out)) for out in outputs]
         candidates = [(out, kinds) for out, kinds in candidates if kinds]
         if not candidates:
@@ -114,11 +220,12 @@ class ViolationStore:
         records = []
         with self.lock, self.connect() as db:
             for output, kinds in candidates:
-                # Keep only the current PPE policy's count and non-compliant
-                # person boxes in new evidence. Old records remain unchanged.
-                if output.increment_id == 'increment_001_ppe':
+                if output.increment_id == PPE:
+                    if summary and db.execute('SELECT 1 FROM inspections WHERE id=?', (summary['id'],)).fetchone():
+                        continue
+                    keys = COUNTS if summary else ('improper_attire',)
                     output = output.model_copy(update={
-                        'statistics': [metric for metric in output.statistics if metric.key == 'improper_attire'],
+                        'statistics': [metric for metric in output.statistics if metric.key in keys],
                         'annotations': [box for box in output.annotations if box.class_name == 'improper_attire'],
                     })
                 values = {m.key:m.value for m in output.statistics}
@@ -144,13 +251,21 @@ class ViolationStore:
                     'image_path':str(path.relative_to(self.root)), 'image_format':'jpg', 'image_quality':90,
                     'review':{'status':'pending','note':'','updated_at':None,'revision':0,'history':[]}}
                 temporary = path.with_name(path.name+'.tmp')
+                created = []
                 try:
+                    if output.increment_id == PPE and summary:
+                        summary['violation_id'] = record['id']
+                        record.update(schema_version=2, inspection_summary=summary)
+                        self._ppe_images(path, frame, record, output, created)
                     temporary.write_bytes(encoded.tobytes()); os.replace(temporary,path)
                     self.atomic_json(path.with_suffix('.json'), record)
                     self.index(db, record, path.with_suffix('.json'))
                 except Exception:
                     temporary.unlink(missing_ok=True)
-                    if not path.with_suffix('.json').exists(): path.unlink(missing_ok=True)
+                    if not path.with_suffix('.json').exists():
+                        path.unlink(missing_ok=True)
+                        for image in created:
+                            image.unlink(missing_ok=True)
                     raise
                 records.append(record['id'])
         return records
@@ -177,6 +292,23 @@ class ViolationStore:
                 [*params,page_size,(page-1)*page_size]).fetchall()
             items = [self.get(row['id'])[0] for row in rows]
         return {'items':items,'total':total,'page':page,'page_size':page_size}
+
+    def inspections(self, source='', date='', task_id='', page=1, page_size=30):
+        """统计口径为成功巡检的人次。未完成记录保留，但不计入人数和违规巡检数。"""
+        filters = {k:v for k,v in (('source_code', source), ('date', date), ('task_id', task_id)) if v}
+        where = ' WHERE ' + ' AND '.join(k+'=?' for k in filters) if filters else ''
+        params = list(filters.values())
+        sums = ','.join(f"COALESCE(SUM(json_extract(summary,'$.statistics.{k}')),0) AS {k}" for k in COUNTS)
+        with self.lock, self.connect() as db:
+            totals = dict(db.execute(f"""SELECT count(*) AS total, COALESCE(SUM(completed),0) AS completed,
+                COUNT(CASE WHEN json_extract(summary,'$.statistics.improper_attire') > 0 THEN 1 END) AS violating_inspections,
+                {sums} FROM inspections{where}""", params).fetchone())
+            total = totals.pop('total')
+            totals['incomplete'] = total - totals['completed']
+            items = [json.loads(r[0]) for r in db.execute(
+                f'SELECT summary FROM inspections{where} ORDER BY saved_at DESC,id DESC LIMIT ? OFFSET ?',
+                [*params,page_size,(page-1)*page_size])]
+        return {'items':items,'total':total,'page':page,'page_size':page_size,'totals':totals}
 
     def options(self):
         with self.lock, self.connect() as db:

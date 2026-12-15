@@ -8,7 +8,7 @@ import type { Source, TaskState } from '../src/types.ts'
 
 function fixture() {
   const source: Source = {id:'input-camera',name:'现场摄像头',kind:'camera',location:'现场',online:true,incrementIds:['increment_001_ppe']}
-  const settings = normalizeSettings({incrementId:'increment_001_ppe',threshold:.3,sampleFps:10,duration:0,snapshotInterval:8})
+  const settings = normalizeSettings({incrementId:'increment_001_ppe',threshold:.3,sampleFps:10,duration:0,inspectionInterval:45,inspectionWindow:5,inspectionSamples:21,vestReview:'review'})
   const task: TaskState = {status:'idle',draft:settings,settings,stats:emptyStats(),elapsed:0,detections:[],logs:[],history:[]}
   const snapshot: ServerTask = {id:'existing-task',input_id:source.id,source_type:'camera',source_id:'network-test',
     background:true,paused:false,status:'running',settings,algorithms:[settings],outputs:[],last_output:null,
@@ -23,7 +23,10 @@ test('页面刷新后恢复后端已有任务及实际参数，沿用原任务ID
   assert.equal(task.taskId,'existing-task')
   assert.equal(task.status,'running')
   assert.equal(task.background,true)
-  assert.equal(task.settings.snapshotInterval,8)
+  assert.equal(task.settings.inspectionInterval,45)
+  assert.equal(task.draft.inspectionWindow,5)
+  assert.equal(task.draft.inspectionSamples,21)
+  assert.equal(task.draft.vestReview,'review')
   assert.equal(task.stats.frames,120)
   assert.equal(task.violationRecords,3)
   assert.equal(task.resultMediaTime,15)

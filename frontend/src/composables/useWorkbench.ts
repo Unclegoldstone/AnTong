@@ -10,7 +10,7 @@ import { api, ApiError } from '../api'
 import { defaultSpeakerSettings } from '../speakers'
 import { LocalCapture, localDevices, cameraError } from '../localCamera'
 import { demoIncrements, demoSources, tickDemo } from '../demo'
-import { emptyStats, isVideo, validateSettings, normalizeSettings, normalizeDisplaySettings, defaultDisplaySettings, primaryCount, appendAlarms } from '../lib'
+import { emptyStats, isVideo, validateSettings, normalizeSettings, inspectionDefaults, normalizeDisplaySettings, defaultDisplaySettings, primaryCount, appendAlarms } from '../lib'
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 
@@ -323,7 +323,7 @@ export function useWorkbench() {
             ensureTask(input)
             const task = tasks[input.id]!
             task.draft = normalizeSettings(taskDraft); task.settings = clone(task.draft)
-            task.algorithmDrafts = algorithmDrafts || {}
+            task.algorithmDrafts = Object.fromEntries(Object.entries(algorithmDrafts || {}).map(([id, draft]) => [id, normalizeSettings(draft)]))
             task.display = normalizeDisplaySettings(display)
           }
           // Let the restore-triggered watch run before enabling writes.
@@ -470,7 +470,7 @@ export function useWorkbench() {
 
   function resetAlgorithmSettings() {
     if (!current.value || locked.value) return
-    current.value.draft = normalizeSettings({ ...current.value.draft, threshold: current.value.draft.incrementId === 'increment_002_fire_smoke' ? .25 : current.value.draft.threshold, snapshotInterval: 5, personConfidence: undefined, tracker: undefined, confirmation: undefined, fireSmoke: undefined })
+    current.value.draft = normalizeSettings({ ...current.value.draft, threshold: current.value.draft.incrementId === 'increment_002_fire_smoke' ? .25 : current.value.draft.threshold, ...inspectionDefaults, personConfidence: undefined, tracker: undefined, confirmation: undefined, fireSmoke: undefined })
   }
 
   function saveSettings() {
@@ -508,7 +508,7 @@ export function useWorkbench() {
     const selected = source.value
     const task = current.value
     if (!selected || !task || exportBusy(task)) return
-    if (mode.value !== 'api' || selected.kind !== 'file' || !selected.file) return notify('请选择本地视频并连接真实后端后导出')
+    if (mode.value !== 'api' || selected.kind !== 'file' || (!selected.file && !selected.uploadedVideo)) return notify('请选择本地视频并连接真实后端后导出')
     if (!selected.incrementIds?.length) return notify('请至少选择一个增量')
     // 点击时冻结所有已选增量和显示参数，后续编辑不影响正在导出的文件。
     const sourceSnapshot = { ...selected }
@@ -520,7 +520,7 @@ export function useWorkbench() {
     }
     const settings = clone(task.draft)
     const display = clone(task.display || defaultDisplaySettings())
-    task.videoExport = { id: '', status: 'preparing', processed_frames: 0, total_frames: task.totalFrames || 0, progress: 0, output_path: '', file_name: selected.file.name }
+    task.videoExport = { id: '', status: 'preparing', processed_frames: 0, total_frames: task.totalFrames || 0, progress: 0, output_path: '', file_name: selected.file?.name || selected.name }
     try {
       task.videoExport = await api.exportVideo(baseUrl.value, sourceSnapshot, settings, algorithms, display, overlay)
       notify('视频导出已开始，将保存到项目 outputs 文件夹')
@@ -686,7 +686,10 @@ export function useWorkbench() {
           task.awaitingResume = false
           pendingAcks.delete(sourceId)
           releaseUnused()
-          if (packet.reason === 'eof' && task.output?.increment_id === 'increment_001_ppe' && (task.settings.snapshotInterval ?? 5) > 0) notify('视频已播放完成，快照统计已更新')
+          if (packet.reason === 'eof' && task.outputs?.increment_001_ppe) {
+            const status = task.outputs.increment_001_ppe.inspection?.status
+            notify(status === 'incomplete' || status === 'collecting' ? '播放结束，最后一次巡检未完成' : '视频已播放完成')
+          }
           else if (packet.reason === 'eof') notify(task.hasSeek || task.startPosition ? '已分析至视频末尾，跳过的部分未计入分析' : '视频已完整分析，全部帧处理完成')
           return
         }

@@ -193,7 +193,7 @@ class VideoExporter:
             # 永远处理完整视频一次；与实时预览使用不同会话，不影响其统计或进度。
             task_request = TaskRequest.model_validate(request.model_dump(exclude={'display','overlay'}))
             task = self.manager.create(task_request, purpose='export')
-            task.force_snapshot = True  # 连续视频导出逐帧独立检测，预览间隔不制造旧框。
+            task.force_snapshot = True  # 保留巡检节奏，导出不重复写入巡检及违规历史。
             job = ExportJob(task, request.model_copy(deep=True), target)
             self.jobs[job.id] = job
             self.executor.submit(self.run, job, exe)

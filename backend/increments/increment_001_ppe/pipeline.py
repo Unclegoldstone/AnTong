@@ -1,155 +1,218 @@
-"""单帧不规范着装检测：安全帽与安全服正类均未检出的人员才输出违规人物框。"""
+"""增量 1。先在输入源 ROI 检出人员，再按人裁剪并在一次短巡检内确认装备。"""
 from copy import deepcopy
-from pathlib import Path
-from threading import Lock, RLock
 import math
-import numpy as np
+from pathlib import Path
+from threading import Lock
+
 import yaml
-from common.schemas import Annotation, IncrementOutput, Metric
+
+from common.schemas import Annotation, IncrementOutput, Metric, Settings
 from common.roi import crop_roi, map_annotations
+from .inspection import Observation
+from .schedule import SnapshotSession
+from .visibility import blocked_slots
 
 ROOT = Path(__file__).resolve().parent
 INCREMENT_ID = 'increment_001_ppe'
 PPE = {
-    'Hardhat': ('helmet', True, '已戴安全帽'),
-    'NO-Hardhat': ('helmet', False, '未戴安全帽'),
-    'Safety Vest': ('vest', True, '已穿安全服'),
-    'NO-Safety Vest': ('vest', False, '未穿安全服'),
+    'Hardhat': ('helmet', True),
+    'NO-Hardhat': ('helmet', False),
+    'Safety Vest': ('vest', True),
+    'NO-Safety Vest': ('vest', False),
 }
+METRICS = dict(total_people='总人数', compliant='合规人数', improper_attire='违规人数',
+               unknown='待确认人数', no_helmet='未戴安全帽', no_vest='未穿反光背心', both_missing='两项均未穿戴')
 
 
 def expanded_crop(box, shape, padding):
-    x1,y1,x2,y2 = box
-    w,h = x2-x1,y2-y1
-    return max(0,int(x1-w*padding)),max(0,int(y1-h*padding)),min(shape[1],math.ceil(x2+w*padding)),min(shape[0],math.ceil(y2+h*padding))
+    x1, y1, x2, y2 = box
+    w, h = x2 - x1, y2 - y1
+    return (max(0, int(x1-w*padding)), max(0, int(y1-h*padding)),
+            min(shape[1], math.ceil(x2+w*padding)), min(shape[0], math.ceil(y2+h*padding)))
 
 
 def owner_of(coords, people, slot='helmet'):
-    """按头部/躯干位置为两类装备分别选择唯一人员，防止邻人装备串配。"""
-    cx,cy = (coords[0]+coords[2])/2,(coords[1]+coords[3])/2
-    candidates=[]
-    low,high,target=(-.15,.4,.12) if slot=='helmet' else (.18,.82,.45)
-    for i,(x1,y1,x2,y2) in enumerate(people):
-        rx,ry=(cx-x1)/max(1,x2-x1),(cy-y1)/max(1,y2-y1)
+    """按头部、躯干位置选择唯一人员。两人都可能匹配时丢弃该证据。"""
+    cx, cy = (coords[0]+coords[2])/2, (coords[1]+coords[3])/2
+    candidates = []
+    low, high, target = (-.15, .4, .12) if slot == 'helmet' else (.18, .82, .45)
+    for i, (x1, y1, x2, y2) in enumerate(people):
+        rx, ry = (cx-x1)/max(1, x2-x1), (cy-y1)/max(1, y2-y1)
         if -.1 <= rx <= 1.1 and low <= ry <= high:
-            candidates.append(((rx-.5)**2+(ry-target)**2,i))
-    return min(candidates)[1] if candidates else None
+            candidates.append(((rx-.5)**2+(ry-target)**2, i))
+    candidates.sort()
+    if not candidates or (len(candidates) > 1 and candidates[1][0]-candidates[0][0] < .04):
+        return None
+    return candidates[0][1]
 
 
-def decide(evidence, margin, visible=True):
-    """缺少装备证据不等于未穿戴；证据冲突或对应部位不可见时保留未知。"""
-    if not visible or not evidence: return None,None
-    positive,negative=evidence.get(True),evidence.get(False)
-    if positive and negative and abs(positive[0]-negative[0]) <= margin: return None,None
-    if positive and (not negative or positive[0] > negative[0]): return True,positive
-    return False,negative
+def decide(evidence, blocked):
+    if blocked or len(evidence) != 1:
+        return None, 0.
+    return next(iter(evidence.items()))
 
 
-class SnapshotSession:
-    def __init__(self, config):
-        self.config=deepcopy(config)
-        self.lock=RLock()
-        self.closed=False
-        self.last_frame=-1
-        self.last_time=-1.
-        # 仅调度层使用的最近快照缓存，不含跨帧人员ID或确认状态。
-        self.last_snapshot=None
-        self.last_snapshot_time=None
-
-
-def build_output(*,people,scores,evidence,width,height,task_id,camera_id,frame_id,timestamp_ms,min_height,margin):
-    """Only people without either positive PPE detection are improper.
-
-    Positive evidence has already passed the confidence threshold and unique
-    ownership matching in infer(). Negative/ambiguous PPE detections never
-    override a positive helmet or vest. min_height/margin stay in the signature
-    for existing callers; min_height only gates the crop inference upstream.
-    """
-    annotations=[]
-    normalize=lambda box: tuple(max(0.,min(1.,v/(width if i%2==0 else height))) for i,v in enumerate(box))
-    for i,(box,score) in enumerate(zip(people,scores)):
-        helmet_detected=bool(evidence[i].get('helmet',{}).get(True))
-        vest_detected=bool(evidence[i].get('vest',{}).get(True))
-        if helmet_detected or vest_detected:
+def build_output(observations, decisions, shape, **metadata):
+    """同一人在末帧只计一次，两项缺失分别进入明细。"""
+    height, width = shape[:2]
+    counts = dict.fromkeys(METRICS, 0)
+    counts['total_people'] = len(observations)
+    annotations = []
+    for item, decision in zip(observations, decisions, strict=True):
+        helmet, vest = decision.helmet, decision.vest
+        if helmet is not False and vest is not False:
+            counts['compliant' if helmet and vest else 'unknown'] += 1
             continue
-        annotations.append(Annotation(id=f'f{frame_id}-improper-{i}',coordinates=normalize(box),
-            label='不规范着装',class_name='improper_attire',confidence=score,
-            level='warning',attributes={'helmet':False,'vest':False}))
-    return IncrementOutput(task_id=task_id,camera_id=camera_id,increment_id=INCREMENT_ID,frame_id=frame_id,
-        timestamp_ms=timestamp_ms,sample_timestamp_ms=timestamp_ms,
-        statistics=[Metric(key='improper_attire',name='不规范着装人数',value=len(annotations),unit='人')],
+        counts['improper_attire'] += 1
+        counts['no_helmet'] += helmet is False
+        counts['no_vest'] += vest is False
+        counts['both_missing'] += helmet is False and vest is False
+        reasons, support = [], []
+        if helmet is False:
+            reasons.append('未戴安全帽')
+            support.append(decision.helmet_conf)
+        if vest is False:
+            reasons.append('未穿反光背心')
+            support.append(decision.vest_conf)
+        coords = tuple(max(0., min(1., x/size)) for x, size in zip(item.box, (width, height, width, height)))
+        annotations.append(Annotation(id=f"f{metadata['frame_id']}-ppe-{decision.track_id}", coordinates=coords,
+            target_id=str(decision.track_id), label='、'.join(reasons), class_name='improper_attire',
+            level='warning', confidence=min(support), attributes={'helmet': helmet, 'vest': vest}))
+    return IncrementOutput(**metadata, sampled=True, sample_timestamp_ms=metadata['timestamp_ms'],
+        statistics=[Metric(key=k, name=name, value=counts[k], unit='人') for k, name in METRICS.items()],
         annotations=annotations)
 
 
-
-
 class PPEDetector:
-    def __init__(self,config_path=ROOT/'config.yaml'):
-        self.root=Path(config_path).resolve().parent
-        self.config=yaml.safe_load(Path(config_path).read_text(encoding='utf-8'))
-        self.weights=self.root/self.config['ppe_weights']; self.person_weights=self.root/self.config['person_weights']
-        for path in (self.weights,self.person_weights):
-            if not path.is_file(): raise FileNotFoundError(path)
-        self._model=None; self._person_model=None; self._lock=Lock(); self.device=None; self.load_count=0
+    def __init__(self, config_path=ROOT/'config.yaml'):
+        self.root = Path(config_path).resolve().parent
+        self.config = yaml.safe_load(Path(config_path).read_text(encoding='utf-8'))
+        self.weights = self.root/self.config['ppe_weights']
+        self.person_weights = self.root/self.config['person_weights']
+        for path in (self.weights, self.person_weights):
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        self._lock = Lock()
+        self._model = self._person_model = self._vest = self.device = None
+        self.load_count = 0
 
-    def create_session(self,settings=None):
-        config=deepcopy(self.config)
-        if settings is not None: config['person_confidence']=settings.personConfidence
-        return SnapshotSession(config)
+    def create_session(self, settings=None):
+        settings = settings or Settings(incrementId=INCREMENT_ID)
+        config = deepcopy(self.config)
+        config['person_confidence'] = settings.personConfidence
+        return SnapshotSession(config, settings)
 
     def _load(self):
-        if self._model is not None: return
+        if self._model is not None:
+            return
         import torch
         from ultralytics import YOLO
-        requested=self.config.get('device','auto')
-        self.device=(0 if torch.cuda.is_available() else 'cpu') if requested=='auto' else requested
-        person,ppe=YOLO(str(self.person_weights)),YOLO(str(self.weights))
-        self.person_classes=[i for i,n in person.names.items() if n.lower()=='person']
-        self.ppe_classes=[i for i,n in ppe.names.items() if n in PPE]
-        if not self.person_classes or set(PPE)-set(ppe.names.values()): raise ValueError('人员/安全帽/安全服模型类别不匹配')
-        self._person_model,self._model=person,ppe; self.load_count+=1
+        requested = self.config.get('device', 'auto')
+        self.device = (0 if torch.cuda.is_available() else 'cpu') if requested == 'auto' else requested
+        person, ppe = YOLO(str(self.person_weights)), YOLO(str(self.weights))
+        self.person_classes = [i for i, n in person.names.items() if n.lower() == 'person']
+        self.ppe_classes = [i for i, n in ppe.names.items() if n in PPE]
+        if not self.person_classes or set(PPE)-set(ppe.names.values()):
+            raise ValueError('人员/安全帽/安全服模型类别不匹配')
+        self._person_model, self._model = person, ppe
+        self.load_count += 1
 
-    def infer(self,frame,*,task_id,camera_id,frame_id,timestamp_ms,threshold=.25,roi=None,session=None):
-        if frame is None or frame.ndim!=3 or frame.shape[2]!=3: raise ValueError('输入必须是BGR图像')
-        session=session or self.create_session()
-        original_shape=frame.shape
-        frame,bounds=crop_roi(frame,roi)
-        with session.lock:
-            if session.closed: raise ValueError('快照会话已结束')
-            if frame_id<=session.last_frame or not math.isfinite(timestamp_ms) or timestamp_ms<session.last_time:
-                raise ValueError('帧顺序或时间戳无效')
-            with self._lock:
-                self._load()
-                result=self._person_model.predict(frame,classes=self.person_classes,conf=session.config['person_confidence'],
-                    imgsz=self.config['person_image_size'],device=self.device,save=False,verbose=False)[0]
-                people=result.boxes.xyxy.cpu().tolist(); scores=result.boxes.conf.cpu().tolist()
-                evidence=[{'helmet':{},'vest':{}} for _ in people]; crops=[]; metadata=[]
-                for index,box in enumerate(people):
-                    if box[3]-box[1]<self.config['min_person_height']: continue
-                    x1,y1,x2,y2=expanded_crop(box,frame.shape,self.config['padding'])
-                    if x2>x1 and y2>y1:
-                        crops.append(frame[y1:y2,x1:x2].copy()); metadata.append((index,x1,y1))
-                for offset in range(0,len(crops),self.config['batch_size']):
-                    batch=crops[offset:offset+self.config['batch_size']]
-                    predictions=self._model.predict(batch,classes=self.ppe_classes,conf=threshold,
-                        imgsz=self.config['ppe_image_size'],device=self.device,save=False,verbose=False)
-                    for prediction,(index,dx,dy) in zip(predictions,metadata[offset:offset+len(batch)]):
-                        for coords,cls,conf in zip(prediction.boxes.xyxy.cpu().tolist(),prediction.boxes.cls.cpu().tolist(),prediction.boxes.conf.cpu().tolist()):
-                            name=prediction.names[int(cls)]
-                            if name not in PPE: continue
-                            coords=[coords[0]+dx,coords[1]+dy,coords[2]+dx,coords[3]+dy]
-                            slot,state,_=PPE[name]
-                            if owner_of(coords,people,slot)!=index: continue
-                            old=evidence[index][slot].get(state)
-                            if old is None or conf>old[0]: evidence[index][slot][state]=(float(conf),coords,name)
-            height,width=frame.shape[:2]
-            output=build_output(people=people,scores=scores,evidence=evidence,width=width,height=height,
-                task_id=task_id,camera_id=camera_id,frame_id=frame_id,timestamp_ms=timestamp_ms,
-                min_height=self.config['min_person_height'],margin=self.config['conflict_margin'])
-            session.last_frame,session.last_time=frame_id,timestamp_ms
-            return map_annotations(output,bounds,original_shape)
+    def _review_vests(self, frame, people, blocked, evidence):
+        from .vest_review import VestReview, torso
+        indices = [i for i, slots in enumerate(blocked) if 'vest' not in slots]
+        if not indices:
+            return
+        if self._vest is None:
+            self._vest = VestReview(self.root/self.config['vest_review_weights'], self.device)
+        size = self.config['batch_size']
+        for start in range(0, len(indices), size):
+            batch = indices[start:start+size]
+            margins = self._vest.scores([torso(frame, people[i])[0] for i in batch])
+            for i, margin in zip(batch, margins, strict=True):
+                votes = evidence[i]['vest']
+                if not math.isfinite(margin):
+                    blocked[i].add('vest')
+                elif margin >= self._vest.threshold:
+                    # 仅作为强正证据，线性分类器的原始分数不是概率。
+                    votes[True] = 1.
+                    votes.pop(False, None)
+                elif False in votes and margin > self.config['vest_negative_margin']:
+                    blocked[i].add('vest')
 
-    def finish_session(self,session,timestamp_ms,reason):
+    def _observe(self, frame, config, threshold, review):
+        self._load()
+        options = dict(device=self.device, save=False, verbose=False)
+        result = self._person_model.predict(frame, classes=self.person_classes, conf=config['person_confidence'],
+                                            imgsz=config['person_image_size'], **options)[0]
+        people = result.boxes.xyxy.cpu().tolist()
+        evidence = [{'helmet': {}, 'vest': {}} for _ in people]
+        blocked, metadata = [], []
+        height, width = frame.shape[:2]
+        for i, box in enumerate(people):
+            x, y, r, b = box
+            if b-y < config['min_person_height'] or min(x, y, width-r, height-b) <= 2:
+                blocked.append({'helmet', 'vest'})
+                continue
+            slots = blocked_slots(people, i, config['max_part_overlap'])
+            blocked.append(slots)
+            if len(slots) < 2:
+                metadata.append((i, *expanded_crop(box, frame.shape, config['padding'])))
+        size = config['batch_size']
+        for offset in range(0, len(metadata), size):
+            batch = metadata[offset:offset+size]
+            crops = [frame[y:b, x:r].copy() for _, x, y, r, b in batch]
+            predictions = self._model.predict(crops, classes=self.ppe_classes, conf=threshold,
+                                              imgsz=config['ppe_image_size'], **options)
+            for prediction, (i, dx, dy, _, _) in zip(predictions, batch, strict=True):
+                boxes = prediction.boxes
+                for box, cls, conf in zip(boxes.xyxy.cpu().tolist(), boxes.cls.cpu().tolist(), boxes.conf.cpu().tolist()):
+                    name = prediction.names[int(cls)]
+                    if name not in PPE:
+                        continue
+                    slot, state = PPE[name]
+                    coords = [box[0]+dx, box[1]+dy, box[2]+dx, box[3]+dy]
+                    if slot in blocked[i] or owner_of(coords, people, slot) != i:
+                        continue
+                    votes = evidence[i][slot]
+                    votes[state] = max(votes.get(state, 0.), float(conf))
+        if review:
+            self._review_vests(frame, people, blocked, evidence)
+        observations = []
+        for box, seen, slots in zip(people, evidence, blocked):
+            slots.update(slot for slot, votes in seen.items() if len(votes) > 1)
+            helmet, hc = decide(seen['helmet'], 'helmet' in slots)
+            vest, vc = decide(seen['vest'], 'vest' in slots)
+            observations.append(Observation(tuple(box), helmet, vest, hc, vc, 'helmet' in slots, 'vest' in slots))
+        return observations
+
+    def infer(self, frame, *, task_id, camera_id, frame_id, timestamp_ms, threshold=.25, roi=None, session=None):
+        if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
+            raise ValueError('输入必须是BGR图像')
+        session = session or self.create_session()
         with session.lock:
-            session.closed=True; session.last_snapshot=None
+            sample, status = session.advance(frame_id, timestamp_ms)
+            metadata = dict(task_id=task_id, camera_id=camera_id, increment_id=INCREMENT_ID,
+                            frame_id=frame_id, timestamp_ms=timestamp_ms, inspection=session.progress(status))
+            if sample:
+                cropped, bounds = crop_roi(frame, roi)
+                review = session.review == 'review' or (session.review == 'auto' and session.source_matches)
+                with self._lock:
+                    observations = self._observe(cropped, session.config, threshold, review)
+                decisions = session.inspection.update(timestamp_ms, observations)
+                if session.done:
+                    session.inspection = None
+                if status == 'completed':
+                    output = build_output(observations, decisions, cropped.shape, **metadata)
+                    session.last_snapshot = map_annotations(output, bounds, frame.shape)
+                    return session.last_snapshot
+            previous = session.last_snapshot
+            if previous is None:
+                return IncrementOutput(**metadata, sampled=False, statistics=[], annotations=[])
+            # 缓存统计及采样时刻，绝不把上轮坐标贴在当前画面上。
+            return previous.model_copy(update={**metadata, 'sampled': False, 'annotations': []}, deep=True)
+
+    def finish_session(self, session, timestamp_ms, reason):
+        with session.lock:
+            session.closed = True
+            session.inspection = session.last_snapshot = None
             return {}

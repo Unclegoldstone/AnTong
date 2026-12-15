@@ -1,0 +1,153 @@
+"""按巡检窗口记录统计，只有确认违规才保存证据。"""
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import cv2
+from fastapi import HTTPException
+import numpy as np
+from starlette.routing import Match
+
+from common.schemas import Annotation, Metric
+from api import violations
+from runtime.violation_store import ViolationStore
+from test_violations import SAVED, ocr, output, task
+
+
+def inspection(start=0, status='completed', violations=False):
+    counts = dict(total_people=2, compliant=1, improper_attire=0, unknown=1,
+                  no_helmet=0, no_vest=0, both_missing=0)
+    boxes = []
+    if violations:
+        counts.update(total_people=4, improper_attire=2, no_helmet=2, no_vest=1, both_missing=1)
+        for i, vest in enumerate((False, None)):
+            boxes.append(Annotation(id=f'a{i}', target_id=f'p{i}', class_name='improper_attire',
+                label='违规', confidence=.9, level='warning', attributes={'helmet':False, 'vest':vest},
+                coordinates=(.5*i, .25, .5*i+.25, 1.)))
+    return output(sampled=status == 'completed').model_copy(update={
+        'timestamp_ms':start+1000, 'inspection':{'status':status, 'window_start_ms':start,
+                                               'collected':5 if status=='completed' else 1, 'expected':5},
+        'statistics':[Metric(key=k, name=k, value=v) for k,v in counts.items()], 'annotations':boxes})
+
+
+class PPEStorageTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.reader = ocr()
+        self.store = ViolationStore(root.name, self.reader)
+        self.frame = np.full((80, 120, 3), 80, np.uint8)
+        self.task = task()
+
+    def store_sample(self, sample):
+        return self.store.save(self.task, self.frame, [sample], sample.timestamp_ms, SAVED)
+
+    def test_only_terminal_windows_are_persisted_and_incomplete_discards_cached_values(self):
+        for state in ('waiting', 'collecting', 'snapshot'):
+            self.assertEqual(self.store_sample(inspection(status=state, violations=True)), [])
+        self.assertEqual(self.store_sample(inspection()), [])
+        self.assertEqual(self.store_sample(inspection(60000, 'incomplete', True)), [])
+        self.reader.read.assert_not_called()
+        self.assertEqual(self.store.query()['total'], 0)
+        self.assertEqual(len(list(self.store.root.rglob('*.json'))), 2)
+        self.assertFalse(list(self.store.root.rglob('*.jpg')))
+        result = self.store.inspections()
+        self.assertEqual(result['totals'], dict(completed=1, incomplete=1, violating_inspections=0,
+            total_people=2, compliant=1, improper_attire=0, unknown=1, no_helmet=0, no_vest=0, both_missing=0))
+        skipped = next(x for x in result['items'] if x['inspection']['status']=='incomplete')
+        self.assertIsNone(skipped['statistics'])
+        self.assertIsNone(skipped['violation_id'])
+
+    def test_evidence_matches_people_survives_review_rebuild_and_preserves_original(self):
+        self.store_sample(inspection())
+        sample = inspection(60000, violations=True)
+        rid, = self.store_sample(sample)
+        self.assertEqual(self.store_sample(sample), [])
+        self.reader.read.assert_called_once()
+        self.assertEqual(len(list(self.store.root.rglob('*.jpg'))), 4)
+        self.assertTrue((self.frame == 80).all())
+        record, _ = self.store.get(rid)
+        self.assertEqual(record['inspection_summary']['violation_id'], rid)
+        self.assertEqual(record['inspection_summary']['date'], SAVED[:10])
+        self.assertEqual(record['date'], '2026-10-20')  # 文件名仍按画面 OCR。
+        self.assertEqual(len(record['output']['statistics']), 7)
+        self.assertEqual([x['target_id'] for x in record['person_images']], ['p0', 'p1'])
+        self.assertEqual([x['vest'] for x in record['person_images']], [False, None])
+        self.assertEqual([x['helmet'] for x in record['person_images']], [False, False])
+        self.store.review(rid, 'confirmed', '已核实', 0)
+        before = self.store.inspections()
+        self.store.db.unlink()
+        fresh = ViolationStore(self.store.root, self.reader)
+        self.assertEqual(fresh.query(status='confirmed')['total'], 1)
+        self.assertEqual(fresh.inspections(), before)
+        self.assertEqual(fresh.inspections()['totals'], dict(completed=2, incomplete=0, violating_inspections=1,
+            total_people=6, compliant=2, improper_attire=2, unknown=2, no_helmet=2, no_vest=1, both_missing=1))
+
+    def test_history_filters_paging_and_image_routes(self):
+        rid, = self.store_sample(inspection(0, violations=True))
+        self.store_sample(inspection(60000))
+        old, = self.store_sample(output())
+        with patch('api.violations.manager', SimpleNamespace(evidence=self.store)):
+            scope = {'type':'http', 'method':'GET', 'path':'/api/v1/violations/inspections'}
+            route = next(r for r in violations.router.routes if r.matches(scope)[0] == Match.FULL)
+            self.assertIs(route.endpoint, violations.inspections)
+            result = route.endpoint(source='camera_001', task_id='task', date=SAVED[:10], page_size=1, page=2)
+            self.assertEqual(result['total'], 2)
+            self.assertEqual(len(result['items']), 1)
+            self.assertEqual(result['totals']['total_people'], 6)
+            for field in ('source', 'task_id', 'date'):
+                empty = route.endpoint(page=1, page_size=1, **{field:'other'})
+                self.assertEqual(empty['total'], 0)
+                self.assertEqual(sum(empty['totals'].values()), 0)
+            responses = {'image':violations.image(rid), 'overview':violations.overview(rid),
+                         'people/0':violations.person_image(rid,0), 'people/1':violations.person_image(rid,1)}
+            for suffix, response in responses.items():
+                self.assertEqual(response.headers['content-type'], 'image/jpeg')
+                img = cv2.imdecode(np.frombuffer(Path(response.path).read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+                self.assertEqual(img.shape, (60, 30, 3) if suffix.startswith('people') else self.frame.shape)
+                if suffix == 'overview':
+                    self.assertGreater(img[:, :, 2].max(), 155)
+                else:
+                    self.assertTrue((img == 80).all())
+            for key, index in ((rid, -1), (rid, 2), (old, 0), (old, None)):
+                with self.assertRaises(HTTPException) as exc:
+                    if index is None:
+                        violations.overview(key)
+                    else:
+                        violations.person_image(key, index)
+                self.assertEqual(exc.exception.status_code, 404)
+
+    def test_recording_switch_and_idempotency_by_task_cycle_segment(self):
+        sample = inspection(violations=True)
+        self.task.request.record_violations = False
+        self.store_sample(sample)
+        self.task.request.record_violations = True
+        self.task.force_snapshot = True
+        self.store_sample(sample)
+        self.task.force_snapshot = False
+        self.store_sample(sample.model_copy(update={'sampled':False}))
+        self.assertEqual(self.store.inspections()['total'], 0)
+        self.reader.read.assert_not_called()
+        for name, cycle, segment in [('task',1,1), ('task',1,2), ('task',2,1), ('another',1,1)]:
+            self.task.id, self.task.cycle_index, self.task.segment_index = name, cycle, segment
+            self.assertEqual(len(self.store_sample(sample)), 1)
+            self.assertEqual(self.store_sample(sample), [])
+        self.assertEqual(self.store.inspections()['total'], 4)
+        self.assertEqual(self.store.inspections(task_id='task')['total'], 3)
+        self.assertEqual(self.store.query()['total'], 4)
+
+    def test_partial_writes_and_inconsistent_evidence_leave_no_images(self):
+        sample = inspection(violations=True)
+        with patch.object(self.store, 'atomic_json', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                self.store_sample(sample)
+        with self.assertRaises(ValueError):
+            self.store_sample(sample.model_copy(update={'annotations':[]}))
+        sample.statistics[0].value += 1
+        with self.assertRaises(ValueError):
+            self.store_sample(sample)
+        self.assertFalse(list(self.store.root.rglob('*.jpg')))
+        self.assertEqual(self.store.inspections()['total'], 0)
+        self.assertEqual(self.store.query()['total'], 0)

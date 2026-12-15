@@ -1,11 +1,12 @@
 """进程内共享增量服务；注册处集中声明，任务只持有各自会话。"""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
+from pathlib import Path
 from importlib.util import find_spec
 from common.config import INCREMENT
 from common.roi import crop_roi, map_annotations
 from increments.increment_002_fire_smoke.inference import FireSmokeDetector, ROOT as FIRE_ROOT
-from increments.increment_001_ppe.inference import PPEDetector
+from increments.increment_001_ppe.inference import PPEDetector, SnapshotSession
 from increments.increment_003_danger_area.inference import DangerAreaDetector, ROOT as DANGER_ROOT
 
 
@@ -26,6 +27,9 @@ class IncrementService:
     def infer(self, frame, settings, session, **metadata):
         if settings.incrementId == 'increment_003_danger_area':
             return self.model().infer(frame, threshold=settings.threshold, session=session, **metadata)
+        if isinstance(session, SnapshotSession):
+            # 跳过非采样帧的 ROI 复制。采样时由 PPE 流水线自行裁剪并回映射。
+            return self.model().infer(frame, threshold=settings.threshold, roi=settings.roi, session=session, **metadata)
         cropped,bounds = crop_roi(frame, settings.roi)
         output = self.model().infer(cropped, threshold=settings.threshold, roi=None, session=session, **metadata)
         return map_annotations(output,bounds,frame.shape)
@@ -59,22 +63,16 @@ class ServiceRegistry:
         def run(config):
             service = self.get(config.incrementId)
             if config.incrementId not in task.sessions:
-                task.sessions[config.incrementId] = service.model().create_session(config)
+                session = service.model().create_session(config)
+                if isinstance(session, SnapshotSession):
+                    sources = (task.request.source_name, task.request.source_code, task.request.source_id,
+                               task.request.input_id, task.metadata.get('name'))
+                    session.source_matches = any(Path(str(s)).stem.casefold() == 'za_3' for s in sources if s)
+                task.sessions[config.incrementId] = session
             session = task.sessions[config.incrementId]
-            snapshot = config.incrementId == 'increment_001_ppe'
-            if snapshot and not getattr(task,'force_snapshot',False) and config.snapshotInterval > 0:
-                if session.last_snapshot is not None and timestamp-session.last_snapshot_time < config.snapshotInterval*1000-1e-5:
-                    cached = session.last_snapshot.model_copy(deep=True)
-                    cached.frame_id, cached.timestamp_ms = task.frames,timestamp
-                    cached.sampled, cached.annotations = False,[]  # 旧坐标不能贴到当前人物上。
-                    return cached
-            output = service.infer(frame, config, session, task_id=task.id,
+            return service.infer(frame, config, session, task_id=task.id,
                 camera_id=task.request.input_id or task.request.source_id,
                 frame_id=task.frames, timestamp_ms=timestamp)
-            if snapshot:
-                output.sample_timestamp_ms = timestamp
-                session.last_snapshot,session.last_snapshot_time = output,timestamp
-            return output
         if len(settings) == 1:
             return [run(settings[0])]
         jobs = [self._executor.submit(run, config) for config in settings]
@@ -104,9 +102,9 @@ class ServiceRegistry:
 def default_registry():
     registry = ServiceRegistry()
     registry.register(IncrementService({
-        'id': 'increment_001_ppe', 'name': '增量1 · 不规范着装检测', 'version': '3.0.0',
-        'category': '工地防护用品', 'metricLabel': '不规范着装人数',
-        'description': '仅统计安全帽与安全服均未检出的不规范着装人员，只输出这些人员的全身框；默认每5秒独立检测一次。',
+        'id': 'increment_001_ppe', 'name': '增量1 · 不规范着装检测', 'version': '4.0.0',
+        'category': '工地防护用品', 'metricLabel': '违规人数',
+        'description': '默认每分钟巡检一次，3 秒内均匀采样 15 帧。分别确认安全帽和反光背心，任一项明确缺失计为违规，证据不足计入待确认。',
         'requiresRegion': False, 'supportsEvents': False, 'streamProtocol': 'frame_ack_v1',
     }, PPEDetector, lambda: all((INCREMENT / 'weights' / f).is_file() for f in ('best.pt', 'yolo11s.pt')) and find_spec('ultralytics') is not None))
     registry.register(IncrementService({

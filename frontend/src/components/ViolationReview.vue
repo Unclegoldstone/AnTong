@@ -5,9 +5,12 @@ import { api } from '../api'
 import { normalizeDisplaySettings } from '../lib'
 import AnnotationSettings from './AnnotationSettings.vue'
 import SnapshotImage from './SnapshotImage.vue'
+import InspectionHistory from './InspectionHistory.vue'
 import type { DisplaySettings, IncrementSnapshot, ViolationRecord } from '../types'
 const props=defineProps<{ baseUrl: string; display?: DisplaySettings }>()
 const dialog=ref<HTMLDialogElement>()
+const showHistory=ref(false)
+const historyLoaded=ref(false)
 const records=ref<ViolationRecord[]>([]),selected=ref<ViolationRecord>()
 const options=ref<{sources:{source_code:string;source_name:string}[];dates:string[];increments:string[]}>({sources:[],dates:[],increments:[]})
 const source=ref(''),date=ref(''),increment=ref(''),status=ref(''),category=ref('')
@@ -28,6 +31,15 @@ function time(record:ViolationRecord) {
   return `日期未识别 · 视频第 ${(record.video_seconds||0).toFixed(2)} 秒`
 }
 function choose(record:ViolationRecord) {selected.value=record;reviewStatus.value=record.review.status;note.value=record.review.note;message.value=''}
+function reviewInspection(record: ViolationRecord) {
+  choose(record)
+  showHistory.value=false
+}
+function equipment(helmet: boolean|null, vest: boolean|null) {
+  const hat = helmet == null ? '安全帽待确认' : helmet ? '已戴安全帽' : '未戴安全帽'
+  const jacket = vest == null ? '背心待确认' : vest ? '已穿背心' : '未穿背心'
+  return [hat, jacket].join(' · ')
+}
 async function load(reset=false) {
   if(reset)page.value=1
   busy.value=true;error.value=''
@@ -38,6 +50,8 @@ async function load(reset=false) {
   }catch(e){error.value=e instanceof Error?e.message:'读取记录失败'}finally{busy.value=false}
 }
 async function open() {
+  showHistory.value=false
+  historyLoaded.value=false
   dialog.value?.showModal();message.value=''
   try{options.value=await api.violationOptions(props.baseUrl)}catch(e){error.value=String(e)}
   await load(true)
@@ -60,7 +74,13 @@ defineExpose({open})
 <template>
   <dialog ref="dialog" class="modal violation-review-modal">
     <div class="modal-heading"><h2><FolderOpen :size="19" />违规记录与审阅</h2><button type="button" class="icon-button" aria-label="关闭违规审阅" @click="dialog?.close()"><X :size="18" /></button></div>
-    <p class="review-intro">记录增量1违规快照及增量3确认后的入侵事件。增量1每张快照独立记录；增量3只在新报警确认时保存，同帧多个入侵报警合并为一张证据。</p>
+    <div class="review-switch" role="group" aria-label="记录类型">
+      <button type="button" :aria-pressed="!showHistory" :class="showHistory ? 'secondary-button' : 'primary-button'" @click="showHistory=false">违规审阅</button>
+      <button type="button" :aria-pressed="showHistory" :disabled="saving || busy" :class="showHistory ? 'primary-button' : 'secondary-button'" @click="historyLoaded=true; showHistory=true">增量1巡检历史</button>
+    </div>
+    <InspectionHistory v-if="historyLoaded" v-show="showHistory" :base-url="baseUrl" @review="reviewInspection" />
+    <template v-if="!showHistory">
+    <p class="review-intro">增量1每次巡检确认违规后保存一次现场证据。增量3只在新报警确认时保存，同帧多个入侵报警共用一张图片。</p>
     <form class="review-filters" @submit.prevent="load(true)">
       <label>输入源<select v-model="source" aria-label="审阅输入源"><option value="">全部输入源</option><option v-for="s in options.sources" :key="s.source_code" :value="s.source_code">{{s.source_code}} · {{s.source_name}}</option></select></label>
       <label>日期<select v-model="date" aria-label="审阅日期"><option value="">全部日期</option><option v-for="d in options.dates" :key="d" :value="d">{{d==='unknown_date'?'日期未识别':d}}</option></select></label>
@@ -89,12 +109,28 @@ defineExpose({open})
           <div class="snapshot-metrics"><div v-for="metric in selected.output.statistics.filter(m=>m.display!==false)" :key="metric.key"><span>{{metric.name}}</span><b>{{metric.value}}<small>{{metric.unit}}</small></b></div></div>
           <div v-if="selected.increment_id==='increment_003_danger_area'" class="review-ocr"><p v-for="alarm in selected.output.alarms || []" :key="alarm.id">{{alarm.region_name}} · 人员ID {{alarm.target_id}} · {{selected.source_type==='file' ? '视频第 '+(alarm.video_seconds ?? selected.video_seconds ?? 0).toFixed(2)+' 秒' : alarm.occurred_at?.replace('T',' ')}}</p></div>
           <details class="review-ocr"><summary>时间识别详情</summary><p>OCR原文：{{selected.timestamp.ocr_text||'未识别到文字'}}</p><p v-if="selected.timestamp.error">{{selected.timestamp.error}}</p><p>原始视频：{{selected.source_file||'本机摄像头'}} · 模型版本 {{selected.model_version||'未提供'}}</p></details>
-          <div class="review-downloads"><a :href="api.violationImage(baseUrl,selected.id)" target="_blank" rel="noreferrer">查看完整原图</a><a :href="api.violationMetadata(baseUrl,selected.id)">下载JSON</a></div>
+          <div class="review-downloads"><a :href="api.violationImage(baseUrl,selected.id)" target="_blank" rel="noreferrer">查看完整原图</a><a v-if="selected.overview_path" :href="api.violationOverview(baseUrl,selected.id)" target="_blank" rel="noreferrer">查看标注全景</a><a :href="api.violationMetadata(baseUrl,selected.id)">下载JSON</a></div>
+          <div v-if="selected.person_images?.length" class="person-images" aria-label="违规人员证据">
+            <a v-for="(person,index) in selected.person_images" :key="person.annotation_id" :href="api.violationPerson(baseUrl,selected.id,index)" target="_blank" rel="noreferrer">
+              <img :src="api.violationPerson(baseUrl,selected.id,index)" loading="lazy" :alt="'违规人员局部图 ' + (index+1)" />
+              <span>#{{ index+1 }} <template v-if="person.target_id">· 人员 {{ person.target_id }}</template></span>
+              <span>{{ equipment(person.helmet,person.vest) }}</span>
+            </a>
+          </div>
           <form class="review-form" @submit.prevent="save"><label>审阅结论<select v-model="reviewStatus" aria-label="审阅结论"><option v-for="(name,key) in labels" :key="key" :value="key">{{name}}</option></select></label><label>备注<textarea v-model="note" maxlength="2000" rows="3" aria-label="审阅备注" placeholder="填写误报原因或审阅说明"></textarea></label><button class="primary-button" :disabled="saving"><Check :size="15" />{{saving?'正在保存…':'保存审阅结果'}}</button></form>
           <details v-if="selected.review.history.length" class="review-ocr"><summary>审阅历史（{{selected.review.history.length}}）</summary><p v-for="(entry,i) in selected.review.history" :key="i">{{entry.at}} · {{labels[entry.to]}} · {{entry.note||'无备注'}}</p></details>
         </template>
         <p v-else class="review-empty">点击左侧记录，查看原图、检测标记并审阅。</p>
       </section>
     </div>
+    </template>
   </dialog>
 </template>
+
+<style scoped>
+.review-switch { display:flex; flex-wrap:wrap; gap:10px }
+.review-switch button { min-height:34px; font-size:12px }
+.person-images { display:grid; grid-template-columns:repeat(auto-fill,minmax(142px,1fr)); gap:8px; margin-bottom:12px }
+.person-images a { display:grid; gap:4px; font-size:11px; color:var(--wine); text-decoration:none; overflow-wrap:anywhere }
+.person-images img { width:100%; height:132px; object-fit:contain; background:#f7f1f3; border-radius:5px }
+</style>
