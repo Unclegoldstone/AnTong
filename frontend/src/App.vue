@@ -640,7 +640,7 @@ function onMediaError() {
               <p class="count-caption">默认每 60 秒独立巡检一次，在周期开始的 3 秒内等间隔抽取 15 帧。至少采到 8 帧，且最后一个采样时段有画面，才计入汇总。背心复核仅适用于 ZA_3 同机位。</p>
               <p v-if="inspectionIssue" class="review-error" role="alert">{{ inspectionIssue }}</p>
               <button class="text-button" :disabled="locked" @click="w.resetAlgorithmSettings">恢复算法默认值</button>
-              <p class="algorithm-note">每次巡检统计最后一张采样图中检测区域内的人员，结合多帧判断着装。确认未戴安全帽或未穿反光背心即计违规，同一人两项均缺只计 1 人。证据不足列为待确认。连续播放和导出时只在巡检完成帧标记违规人员。单图仅供预览。</p>
+              <p class="algorithm-note">每次巡检统计最后一张采样图中检测区域内的人员，结合多帧判断着装。确认未戴安全帽或未穿反光背心即计违规，每人只计一次。其余人员（含证据不足者）按合规统计。播放和导出时，仅在巡检完成帧用红框标记违规人员、绿框标记合规人员。单图仅供预览。</p>
             </div>
             <div v-if="current.draft.incrementId === 'increment_003_danger_area' && current.draft.dangerArea" class="algorithm-settings">
               <h4>其他参数</h4>

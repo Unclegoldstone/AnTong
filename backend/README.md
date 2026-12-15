@@ -1,6 +1,6 @@
 # 安瞳后端 · 增量服务
 
-增量 1 按周期采样，在短窗口内关联人员并分别核实安全帽和反光背心。以最后一张采样图中的人员为准，确认任意一项缺失即计违规。证据不足标为待确认。参数、统计口径与模型来源见[增量 1 说明](increments/increment_001_ppe/README.md)。
+增量 1 按周期采样，在短窗口内关联人员并分别核实安全帽和反光背心。以最后一张采样图中的人员为准，确认任意一项缺失即计违规。其余人员按合规统计，包括穿戴证据不足者。参数、统计口径与模型来源见[增量 1 说明](increments/increment_001_ppe/README.md)。
 
 ## 启动
 
@@ -23,8 +23,8 @@ python main.py
 
 `IncrementOutput` 附带任务、输入源、增量、帧编号和时间戳。读取增量 1 的新巡检结果时应同时检查 `inspection.status == 'completed'` 和 `sampled == true`。
 
-- `statistics` 中增量 1 提供总人数 `total_people`、合规 `compliant`、违规 `improper_attire`、待确认 `unknown`、未戴安全帽 `no_helmet`、未穿反光背心 `no_vest` 和两项均缺 `both_missing`。两项均缺的人在违规人数中只计一次。增量 2 的实时及累计火烟统计保持原有规则。
-- `annotations` 使用归一化到完整原图的 xyxy 坐标，附带标签、置信度和等级。增量 1 巡检完成帧的 `improper_attire` 标记违规者，`compliant_attire` 只画绿框，无标签和 ID。待确认人员不画框。`target_id` 仅在本轮有效。
+- `statistics` 中增量 1 提供总人数 `total_people`、合规 `compliant`、违规 `improper_attire`、未戴安全帽 `no_helmet`、未穿反光背心 `no_vest` 和两项均缺 `both_missing`。两项均缺的人在违规人数中只计一次。增量 2 的实时及累计火烟统计保持原有规则。
+- `annotations` 使用归一化到完整原图的 xyxy 坐标，附带标签、置信度和等级。增量 1 巡检完成帧的 `improper_attire` 标记违规者，`compliant_attire` 只画绿框，无标签和 ID。绿框表示未判违规，各装备的实际证据仍保存在 `attributes` 中。`target_id` 仅在本轮有效。
 - `inspection` 返回当前状态 `status`、已采帧数 `collected`、计划帧数 `expected`、本轮开始时间 `window_start_ms` 和下轮开始时间 `next_ms`。`collecting` 表示采样中，`waiting` 表示等待下一轮，`completed` 和 `incomplete` 分别表示完成和未完成。未完成不按 0 人计算。非完成帧可能携带上一轮的统计，仅供显示，不能重复累计。
 - ROI 是输入源级的归一化矩形，默认全帧。送入各已选模型前先裁剪，再把框映射回完整图像。
 

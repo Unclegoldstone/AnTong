@@ -15,7 +15,21 @@ from common.time_ocr import TimestampOCR, parse_overlay_time
 
 PPE = 'increment_001_ppe'
 DANGER = 'increment_003_danger_area'
-COUNTS = ('total_people', 'compliant', 'improper_attire', 'unknown', 'no_helmet', 'no_vest', 'both_missing')
+COUNTS = ('total_people', 'compliant', 'improper_attire', 'no_helmet', 'no_vest', 'both_missing')
+
+
+def _merge_unknown(counts):
+    """按两类口径读取旧统计，保持原始 JSON 和 SQLite 历史索引不变。"""
+    if counts is not None and 'unknown' in counts:
+        counts['compliant'] += counts.pop('unknown')
+
+
+def _inspection_view(summary):
+    if summary['inspection']['status'] == 'completed':
+        _merge_unknown(summary['statistics'])
+    else:
+        summary['statistics'] = None
+    return summary
 
 
 def safe_code(value):
@@ -149,9 +163,12 @@ class ViolationStore:
         counts = None
         if status == 'completed':
             values = {m.key:m.value for m in output.statistics}
+            if values.get('unknown', 0) < 0 or values['compliant'] < 0:
+                raise ValueError('巡检统计与人数不一致')
+            _merge_unknown(values)
             counts = {key:values[key] for key in COUNTS}
             if (min(counts.values()) < 0 or
-                    counts['total_people'] != counts['improper_attire'] + counts['unknown'] + counts['compliant'] or
+                    counts['total_people'] != counts['improper_attire'] + counts['compliant'] or
                     counts['improper_attire'] != counts['no_helmet'] + counts['no_vest'] - counts['both_missing'] or
                     counts['both_missing'] > min(counts['no_helmet'], counts['no_vest'])):
                 raise ValueError('巡检统计与人数不一致')
@@ -210,7 +227,7 @@ class ViolationStore:
                     outputs = [out for out in outputs if out is not ppe]
                     summary = None
                 elif not triggers(ppe):
-                    # 正常、未知或未完成的巡检只落统计，禁止调用 OCR 或保存图片。
+                    # 无违规或未完成的巡检只落统计，禁止调用 OCR 或保存图片。
                     path = self.contained(f"{source_code}/{summary['date']}/inspections/{summary['id']}.json")
                     path.parent.mkdir(parents=True, exist_ok=True)
                     self.atomic_json(path, summary)
@@ -247,7 +264,8 @@ class ViolationStore:
                         continue
                     keys = COUNTS if summary else ('improper_attire',)
                     output = output.model_copy(update={
-                        'statistics': [metric for metric in output.statistics if metric.key in keys],
+                        'statistics': [metric.model_copy(update={'value':summary['statistics'][metric.key]})
+                                       if summary else metric for metric in output.statistics if metric.key in keys],
                         'annotations': [box for box in output.annotations if box.type == 'bbox' and box.class_name == 'improper_attire'],
                     })
                 elif output.increment_id == DANGER:
@@ -306,6 +324,13 @@ class ViolationStore:
             # 只投影历史记录的系统判定；不回写或改动原始证据。
             record.pop('review', None)
             output = record['output']
+            if record['increment_id'] == PPE:
+                if record.get('inspection_summary'):
+                    _inspection_view(record['inspection_summary'])
+                metrics = {m['key']: m for m in output.get('statistics', [])}
+                if 'unknown' in metrics and 'compliant' in metrics:
+                    metrics['compliant']['value'] += metrics.pop('unknown')['value']
+                    output['statistics'] = list(metrics.values())
             output['annotations'] = [box for box in output['annotations']
                                      if _violation_box(record['increment_id'], box)]
             if 'person_images' in record:
@@ -332,14 +357,18 @@ class ViolationStore:
         filters = {k:v for k,v in (('source_code', source), ('date', date), ('task_id', task_id)) if v}
         where = ' WHERE ' + ' AND '.join(k+'=?' for k in filters) if filters else ''
         params = list(filters.values())
-        sums = ','.join(f"COALESCE(SUM(json_extract(summary,'$.statistics.{k}')),0) AS {k}" for k in COUNTS)
+        # 聚合覆盖所有匹配页。旧记录可能含有上轮缓存，未完成的巡检不贡献人次。
+        sums = ','.join(
+            f"COALESCE(SUM(CASE WHEN completed THEN json_extract(summary,'$.statistics.{k}') END),0) AS {k}"
+            for k in (*COUNTS, 'unknown'))
         with self.lock, self.connect() as db:
             totals = dict(db.execute(f"""SELECT count(*) AS total, COALESCE(SUM(completed),0) AS completed,
-                COUNT(CASE WHEN json_extract(summary,'$.statistics.improper_attire') > 0 THEN 1 END) AS violating_inspections,
+                COUNT(CASE WHEN completed AND json_extract(summary,'$.statistics.improper_attire') > 0 THEN 1 END) AS violating_inspections,
                 {sums} FROM inspections{where}""", params).fetchone())
+            _merge_unknown(totals)
             total = totals.pop('total')
             totals['incomplete'] = total - totals['completed']
-            items = [json.loads(r[0]) for r in db.execute(
+            items = [_inspection_view(json.loads(r[0])) for r in db.execute(
                 f'SELECT summary FROM inspections{where} ORDER BY saved_at DESC,id DESC LIMIT ? OFFSET ?',
                 [*params,page_size,(page-1)*page_size])]
         return {'items':items,'total':total,'page':page,'page_size':page_size,'totals':totals}

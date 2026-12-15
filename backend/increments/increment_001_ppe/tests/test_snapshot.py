@@ -72,33 +72,33 @@ class SnapshotTests(unittest.TestCase):
         return output, {m.key:m.value for m in output.statistics}
 
     def test_each_confirmed_missing_item_counts_once(self):
-        cases = [([],0,0,1), ([NO_HELMET],1,0,0), ([NO_VEST],0,1,0),
-                 ([NO_HELMET,NO_VEST],1,1,0), ([HELMET],0,0,1), ([VEST],0,0,1),
-                 ([HELMET,VEST],0,0,0), ([HELMET,NO_VEST],0,1,0), ([NO_HELMET,VEST],1,0,0)]
-        for rows, h, v, unknown in cases:
+        # Cover all nine combinations of positive, negative and missing evidence.
+        cases = [([],None,None), ([NO_HELMET],False,None), ([NO_VEST],None,False),
+                 ([NO_HELMET,NO_VEST],False,False), ([HELMET],True,None), ([VEST],None,True),
+                 ([HELMET,VEST],True,True), ([HELMET,NO_VEST],True,False), ([NO_HELMET,VEST],False,True)]
+        for rows, helmet, vest in cases:
+            h, v = int(helmet is False), int(vest is False)
             with self.subTest(rows=rows):
                 model = detector()
                 out, stats = self.inspect(model, rows)
                 self.assertEqual(model._model.last_kwargs['conf'], .4)
-                self.assertEqual(stats, dict(total_people=1, compliant=1-unknown-max(h,v),
-                    improper_attire=max(h,v), unknown=unknown, no_helmet=h, no_vest=v, both_missing=h*v))
-                self.assertEqual(len(out.annotations), 1-unknown)
-                if stats['compliant']:
-                    a = out.annotations[0]
+                self.assertEqual(stats, dict(total_people=1, compliant=1-max(h,v),
+                    improper_attire=max(h,v), no_helmet=h, no_vest=v, both_missing=h*v))
+                a, = out.annotations
+                self.assertEqual(a.attributes, {'helmet': helmet, 'vest': vest})
+                if h or v:
+                    self.assertEqual((a.class_name, a.level, a.target_id), ('improper_attire','warning','1'))
+                else:
                     self.assertEqual((a.class_name, a.level, a.color), ('compliant_attire','normal','#16a34a'))
                     self.assertEqual((a.label, a.target_id), ('', None))
-                    self.assertEqual(a.attributes, {'helmet':True, 'vest':True})
-                elif stats['improper_attire']:
-                    a = out.annotations[0]
-                    self.assertEqual((a.class_name, a.level, a.target_id), ('improper_attire','warning','1'))
-                    self.assertEqual(a.attributes['helmet'] is False, bool(h))
-                    self.assertEqual(a.attributes['vest'] is False, bool(v))
+                    if helmet is None or vest is None:
+                        self.assertEqual(a.confidence, 0)
 
     def test_conflict_and_wrong_owner_are_not_negative_votes(self):
         for rows in ([HELMET,NO_HELMET], [VEST,NO_VEST], [([170,20,200,40],.95,1)]):
             out, stats = self.inspect(detector(),rows)
-            self.assertEqual(stats['unknown'], 1)
-            self.assertFalse(out.annotations)
+            self.assertEqual((stats['compliant'], stats['improper_attire']), (1, 0))
+            self.assertEqual([a.class_name for a in out.annotations], ['compliant_attire'])
         self.assertIsNone(owner_of([170,20,200,40], [[20,20,100,180]], 'helmet'))
 
     def test_small_or_clipped_people_still_count_but_cannot_trigger(self):
@@ -106,8 +106,8 @@ class SnapshotTests(unittest.TestCase):
             model = detector()
             model._person_model.people = [box]
             out, stats = self.inspect(model,[NO_HELMET,NO_VEST])
-            self.assertEqual(stats['unknown'], 1)
-            self.assertFalse(out.annotations)
+            self.assertEqual((stats['compliant'], stats['improper_attire']), (1, 0))
+            self.assertEqual([a.class_name for a in out.annotations], ['compliant_attire'])
             self.assertEqual(model._model.inputs, [])
 
     def test_roi_cropped_for_both_models_and_person_box_mapped_back(self):
@@ -119,7 +119,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(all(np.all(image==10) for image in model._person_model.inputs+model._model.inputs))
         np.testing.assert_allclose(out.annotations[0].coordinates,(.3,.25,.5,.65))
 
-    def test_mixed_attire_maps_only_confirmed_people_to_full_frame(self):
+    def test_mixed_attire_maps_every_person_to_full_frame(self):
         from unittest.mock import patch
         from increments.increment_001_ppe.inspection import Observation
         model = detector()
@@ -130,8 +130,11 @@ class SnapshotTests(unittest.TestCase):
         ]
         with patch.object(model, '_observe', return_value=observations):
             out, stats = self.inspect(model, [], frame=np.zeros((400,400,3),np.uint8), roi=(.25,.2,.75,.8))
-        self.assertEqual((stats['compliant'],stats['improper_attire'],stats['unknown']), (1,1,1))
-        self.assertEqual([a.class_name for a in out.annotations], ['compliant_attire','improper_attire'])
+        self.assertEqual((stats['total_people'], stats['compliant'], stats['improper_attire']), (3, 2, 1))
+        self.assertEqual([a.class_name for a in out.annotations],
+                         ['compliant_attire', 'improper_attire', 'compliant_attire'])
+        self.assertEqual(out.annotations[2].attributes, {'helmet': None, 'vest': True})
+        np.testing.assert_allclose(out.annotations[2].coordinates, (.675,.25,.725,.65))
         np.testing.assert_allclose(out.annotations[0].coordinates, (.3,.25,.5,.65))
         np.testing.assert_allclose(out.annotations[1].coordinates, (.53,.25,.655,.65))
 
@@ -139,8 +142,10 @@ class SnapshotTests(unittest.TestCase):
         for margin, rows, count in ((-.1,[NO_VEST],0),(-1,[],0),(.9,[NO_VEST],0),(-1,[NO_VEST],1)):
             model = detector()
             model._vest = SimpleNamespace(threshold=.8, scores=lambda crops:[margin]*len(crops))
-            out, _ = self.inspect(model, rows, review='review')
-            self.assertEqual(len(out.annotations),count)
+            out, stats = self.inspect(model, rows, review='review')
+            self.assertEqual(stats['improper_attire'], count)
+            self.assertEqual([a.class_name for a in out.annotations],
+                             ['improper_attire' if count else 'compliant_attire'])
 
     def test_vest_ownership_uses_torso_instead_of_head(self):
         people = [[20,20,100,180],[80,20,160,180]]

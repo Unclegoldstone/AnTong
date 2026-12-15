@@ -1,4 +1,5 @@
 """按巡检窗口记录统计，只有确认违规才保存证据。"""
+import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from test_violations import SAVED, ocr, output, task
 
 
 def inspection(start=0, status='completed', violations=False):
-    counts = dict(total_people=2, compliant=1, improper_attire=0, unknown=1,
+    counts = dict(total_people=2, compliant=2, improper_attire=0,
                   no_helmet=0, no_vest=0, both_missing=0)
     boxes = []
     if violations:
@@ -55,7 +56,7 @@ class PPEStorageTests(unittest.TestCase):
         self.assertFalse(list(self.store.root.rglob('*.jpg')))
         result = self.store.inspections()
         self.assertEqual(result['totals'], dict(completed=1, incomplete=1, violating_inspections=0,
-            total_people=2, compliant=1, improper_attire=0, unknown=1, no_helmet=0, no_vest=0, both_missing=0))
+            total_people=2, compliant=2, improper_attire=0, no_helmet=0, no_vest=0, both_missing=0))
         skipped = next(x for x in result['items'] if x['inspection']['status']=='incomplete')
         self.assertIsNone(skipped['statistics'])
         self.assertIsNone(skipped['violation_id'])
@@ -76,7 +77,9 @@ class PPEStorageTests(unittest.TestCase):
         self.assertEqual(record['inspection_summary']['violation_id'], rid)
         self.assertEqual(record['inspection_summary']['date'], SAVED[:10])
         self.assertEqual(record['date'], '2026-10-20')  # 文件名仍按画面 OCR。
-        self.assertEqual(len(record['output']['statistics']), 7)
+        self.assertEqual({m['key']:m['value'] for m in record['output']['statistics']},
+                         record['inspection_summary']['statistics'])
+        self.assertNotIn('unknown', record['inspection_summary']['statistics'])
         self.assertEqual([x['target_id'] for x in record['person_images']], ['p0', 'p1'])
         self.assertEqual([x['vest'] for x in record['person_images']], [False, None])
         self.assertEqual([x['helmet'] for x in record['person_images']], [False, False])
@@ -87,7 +90,66 @@ class PPEStorageTests(unittest.TestCase):
         self.assertEqual(fresh.query()['total'], 1)
         self.assertEqual(fresh.inspections(), before)
         self.assertEqual(fresh.inspections()['totals'], dict(completed=2, incomplete=0, violating_inspections=1,
-            total_people=6, compliant=2, improper_attire=2, unknown=2, no_helmet=2, no_vest=1, both_missing=1))
+            total_people=6, compliant=4, improper_attire=2, no_helmet=2, no_vest=1, both_missing=1))
+
+    def test_legacy_counts_merge_in_existing_index_and_after_json_rebuild(self):
+        rid, = self.store_sample(inspection(violations=True))
+        self.store_sample(inspection(60000))
+        self.store_sample(inspection(120000, 'incomplete'))
+        # Recreate both original 4.1 formats, including a stale count on an interrupted window.
+        originals = {}
+        for path in self.store.root.rglob('*.json'):
+            item = json.loads(path.read_text(encoding='utf-8'))
+            summary = item.get('inspection_summary', item)
+            if summary['inspection']['status'] == 'incomplete':
+                summary['statistics'] = dict(total_people=9, compliant=2, improper_attire=1, unknown=6)
+            else:
+                summary['statistics'].update(compliant=1, unknown=1)
+            if 'output' in item:
+                metrics = item['output']['statistics']
+                next(m for m in metrics if m['key']=='compliant')['value'] = 1
+                metrics.append(dict(key='unknown', value=1, name='待确认人数'))
+            self.store.atomic_json(path, item)
+            originals[path] = path.read_bytes()
+            with self.store.connect() as db:
+                self.store._index_inspection(db, summary)
+        self.store_sample(inspection(180000))
+
+        for rebuild in (False, True):
+            if rebuild:
+                self.store.db.unlink()
+                self.store = ViolationStore(self.store.root, self.reader)
+            for page in range(1, 5):
+                result = self.store.inspections(task_id='task', page_size=1, page=page)
+                self.assertEqual(result['totals'], dict(completed=3, incomplete=1, violating_inspections=1,
+                    total_people=8, compliant=6, improper_attire=2, no_helmet=2, no_vest=1, both_missing=1))
+                row, = result['items']
+                if row['inspection']['status'] == 'completed':
+                    self.assertEqual(row['statistics']['compliant'], 2)
+                    self.assertNotIn('unknown', row['statistics'])
+                else:
+                    self.assertIsNone(row['statistics'])
+            detail, _ = self.store.get(rid)
+            counts = detail['inspection_summary']['statistics']
+            self.assertEqual(counts['compliant'], 2)
+            self.assertNotIn('unknown', counts)
+            self.assertEqual({m['key']:m['value'] for m in detail['output']['statistics']}, counts)
+            self.assertEqual([p['vest'] for p in detail['person_images']], [False, None])
+            self.assertEqual(originals, {path:path.read_bytes() for path in originals})
+
+    def test_legacy_output_saves_binary_counts_without_mutating_input(self):
+        sample = inspection(violations=True)
+        next(m for m in sample.statistics if m.key == 'compliant').value = 1
+        sample.statistics.append(Metric(key='unknown', name='待确认人数', value=1))
+        before = sample.model_dump()
+        rid, = self.store_sample(sample)
+        self.assertEqual(sample.model_dump(), before)
+        _, path = self.store.get(rid)
+        record = json.loads(path.read_text(encoding='utf-8'))
+        counts = record['inspection_summary']['statistics']
+        self.assertEqual(counts['compliant'], 2)
+        self.assertNotIn('unknown', counts)
+        self.assertEqual({m['key']:m['value'] for m in record['output']['statistics']}, counts)
 
     def test_history_filters_paging_and_image_routes(self):
         rid, = self.store_sample(inspection(0, violations=True))

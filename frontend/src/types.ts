@@ -311,7 +311,6 @@ export interface InspectionCounts {
   total_people: number
   compliant: number
   improper_attire: number
-  unknown: number
   no_helmet: number
   no_vest: number
   both_missing: number

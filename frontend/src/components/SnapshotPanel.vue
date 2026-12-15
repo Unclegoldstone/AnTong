@@ -41,7 +41,7 @@ function time(snapshot: IncrementSnapshot) {
             <span>{{ metric.name }}</span><b>{{ metric.value }}<small>{{ metric.unit }}</small></b>
           </div>
         </div>
-        <p v-if="card.ppe && card.statistics.length" class="snapshot-no-target">两项均缺只计 1 人，待确认不计违规</p>
+        <p v-if="card.ppe && card.statistics.length" class="snapshot-no-target">未判违规者按合规统计，含证据不足者</p>
         <p v-else-if="card.snapshot && !card.snapshot.output.annotations.length" class="snapshot-no-target">本次采样无可显示标记</p>
       </article>
       <div v-if="!cards.length" class="snapshot-empty"><Camera :size="28" /><span>选择输入源和增量后开始分析</span></div>

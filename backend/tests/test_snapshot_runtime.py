@@ -48,7 +48,7 @@ class SnapshotRuntimeTests(unittest.TestCase):
             self.assertEqual(len(result['annotations']),1)
             self.assertFalse(result['annotations'][0]['attributes']['helmet'])
             self.assertEqual({m['key']:m['value'] for m in result['statistics']},
-                dict(total_people=1, compliant=0, improper_attire=1, unknown=0,
+                dict(total_people=1, compliant=0, improper_attire=1,
                      no_helmet=1, no_vest=0, both_missing=0))
             for t in (3000, 5000, 59999):
                 waiting=manager.process_frame(task,frame,t,10000+t)['output']
@@ -66,11 +66,15 @@ class SnapshotRuntimeTests(unittest.TestCase):
                 packet=manager.process_frame(task,frame,t,10000+t)
             self.assertEqual(len(model._person_model.inputs),30)
             self.assertTrue(packet['output']['sampled'])
-            self.assertEqual(packet['output']['annotations'],[])
+            green, = packet['output']['annotations']
+            self.assertEqual((green['class_name'],green['label'],green['color']), ('compliant_attire','','#16a34a'))
+            self.assertEqual(green['attributes'], {'helmet':None, 'vest':None})
             self.assertEqual(packet['violation_records'],1)
+            self.assertEqual(manager.evidence.query()['total'],1)
             self.assertIsNone(packet['recording_error'])
             totals=manager.evidence.inspections()['totals']
-            self.assertEqual((totals['completed'],totals['unknown'],totals['improper_attire']), (2,1,1))
+            self.assertNotIn('unknown', totals)
+            self.assertEqual((totals['completed'],totals['total_people'],totals['compliant'],totals['improper_attire']), (2,2,1,1))
             manager.evidence.ocr.read.assert_called_once()
             manager.finish(task,'stopped')
 

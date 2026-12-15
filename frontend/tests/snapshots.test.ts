@@ -33,6 +33,19 @@ test('采样中、样本不足不生成新快照，后台恢复后仅显示有�
   assert.equal(resumed.snapshot,undefined)
   assert.equal(resumed.statistics,complete.statistics)
 })
+test('增量1完成巡检时保留证据不足人员的合规绿框及原始穿戴证据',()=>{
+  const frame=output('increment_001_ppe',8,true)
+  frame.inspection={status:'completed',collected:8,expected:15}
+  frame.statistics=Object.entries({total_people:1, compliant:1, improper_attire:0, no_helmet:0, no_vest:0, both_missing:0})
+    .map(([key,value])=>({key,name:key,value,unit:'人',scope:'current_frame' as const}))
+  frame.annotations=[{type:'bbox',id:'a',coordinates:[.1,.2,.3,.4],class_name:'compliant_attire',
+    label:'',level:'normal',color:'#16a34a',target_id:null,confidence:0,attributes:{helmet:true,vest:null}}]
+  const saved=refreshSnapshots({},packet([frame]),'inspection').increment_001_ppe!
+  const view=inspectionView(frame,saved)
+  assert.deepEqual(view.snapshot?.output.annotations,frame.annotations)
+  assert.deepEqual(view.statistics,frame.statistics)
+})
+
 test('前端区分等待首次巡检、初次结果和下一次巡检',()=>{
   const frame=output('increment_001_ppe',1,false)
   frame.inspection={status:'waiting',collected:0,expected:15}

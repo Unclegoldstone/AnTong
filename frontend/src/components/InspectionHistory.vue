@@ -12,7 +12,7 @@ const pages = computed(() => Math.max(1, Math.ceil((result.value?.total || 0) / 
 const busy = ref(false)
 const error = ref('')
 const columns = {
-  total_people: '总人数', compliant: '合规', improper_attire: '违规', unknown: '待确认',
+  total_people: '总人数', compliant: '合规', improper_attire: '违规',
   no_helmet: '未戴安全帽', no_vest: '未穿背心', both_missing: '两项均缺',
 } as const
 let applied = { ...filters.value }
@@ -61,9 +61,8 @@ onMounted(() => load())
         <span>累计检查 <b>{{ result.totals.total_people }}</b> 人次</span>
         <span>合规 <b>{{ result.totals.compliant }}</b> 人次</span>
         <span>违规 <b>{{ result.totals.improper_attire }}</b> 人次</span>
-        <span>待确认 <b>{{ result.totals.unknown }}</b> 人次</span>
       </div>
-      <p class="inspection-intro">按执行日筛选。实采不足 8 帧或最后一个采样时段无画面时，巡检未完成，不计入人数汇总。汇总按算法结果统计，同一人在不同巡检中分别计数。两项均缺只计 1 人，待确认不计违规。点击任务 ID 可筛选该任务。</p>
+      <p class="inspection-intro">按执行日筛选。实采不足 8 帧或最后一个采样时段无画面时，巡检未完成，不计入人数汇总。同一人在不同巡检中分别计数。两项均缺只计 1 人。未判违规的人员均按合规统计，包括证据不足者。点击任务 ID 可筛选该任务。</p>
       <div v-if="result.items.length" class="inspection-scroll">
         <table aria-label="巡检明细">
           <thead><tr>

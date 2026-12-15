@@ -1,4 +1,4 @@
-# 增量 1 · 安全帽和反光背心定期巡检（4.1.0）
+# 增量 1 · 安全帽和反光背心定期巡检（4.2.0）
 
 本增量在一个短采样窗口内关联人员，分别核实安全帽和反光背心。只要确认缺少其中一项，就把该人计入本轮违规人数。反光背心对应 `Safety Vest`，不能据此判断任意厂服是否符合要求。
 
@@ -37,18 +37,17 @@
 | 统计字段 | 含义 |
 | --- | --- |
 | `total_people` | 末帧人员总数 |
-| `compliant` | 两项都确认穿戴 |
+| `compliant` | 两项均未确认缺失，包括穿戴证据不足的人员 |
 | `improper_attire` | 至少一项确认缺失，同一人只计一次 |
-| `unknown` | 尚无确认缺失项，且至少一项未知 |
 | `no_helmet` | 确认未戴安全帽，包含两项均缺的人 |
 | `no_vest` | 确认未穿背心，包含两项均缺的人 |
 | `both_missing` | 确认两项均缺 |
 
-应满足 `total_people = compliant + improper_attire + unknown` 和 `improper_attire = no_helmet + no_vest - both_missing`。一轮采够 8 帧仍有可能全部待确认，每件装备需要独立满足有效票数门槛。
+每名人员只计入一类，`total_people = compliant + improper_attire`。缺失项目允许重叠，`improper_attire = no_helmet + no_vest - both_missing`。
 
-巡检完成帧的 `annotations` 使用完整原图的归一化坐标。违规人员保留原有警告框，确认已戴安全帽且穿着反光背心的人员用无文字绿框（`compliant_attire`），待确认人员不画框。可在当前输入源的「画面标记设置」中开关「规范着装人员绿框」，实时画面、快照和导出视频共用此设置。绿框不进入违规记录和人员截图。
+巡检完成帧的 `annotations` 使用完整原图的归一化坐标。确认缺少任一装备的人员显示红框（`improper_attire`），其余人员显示无文字绿框（`compliant_attire`）。可在当前输入源的「画面标记设置」中开关「规范着装人员绿框」，实时画面、快照和导出视频共用此设置。绿框不进入违规记录和人员截图。
 
-`attributes.helmet` 与 `attributes.vest` 中 `true` 表示确认穿戴，`false` 表示确认缺失，`null` 表示待确认。其他帧不沿用人员框，读取新结论时应检查 `inspection.status`。
+`attributes.helmet` 与 `attributes.vest` 中 `true` 表示确认穿戴，`false` 表示确认缺失，`null` 表示该装备证据不足。只要有一项为 `false` 就判违规，否则按合规统计。绿框也可能出现在两项都为 `null` 的人员身上。其他帧不沿用人员框，读取新结论时应检查 `inspection.status`。
 
 ## 来源与许可记录
 

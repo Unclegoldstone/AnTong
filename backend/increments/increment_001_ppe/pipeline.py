@@ -21,7 +21,7 @@ PPE = {
     'NO-Safety Vest': ('vest', False),
 }
 METRICS = dict(total_people='总人数', compliant='合规人数', improper_attire='违规人数',
-               unknown='待确认人数', no_helmet='未戴安全帽', no_vest='未穿反光背心', both_missing='两项均未穿戴')
+               no_helmet='未戴安全帽', no_vest='未穿反光背心', both_missing='两项均未穿戴')
 
 
 def expanded_crop(box, shape, padding):
@@ -61,14 +61,12 @@ def build_output(observations, decisions, shape, **metadata):
     for item, decision in zip(observations, decisions, strict=True):
         helmet, vest = decision.helmet, decision.vest
         coords = tuple(max(0., min(1., x/size)) for x, size in zip(item.box, (width, height, width, height)))
-        if helmet is True and vest is True:
+        # 仅明确缺失才判违规。证据不足按合规统计，保留各部位的实际判定。
+        if helmet is not False and vest is not False:
             counts['compliant'] += 1
             annotations.append(Annotation(id=f"f{metadata['frame_id']}-ppe-{decision.track_id}", coordinates=coords,
                 label='', class_name='compliant_attire', level='normal', color='#16a34a',
-                confidence=min(decision.helmet_conf, decision.vest_conf), attributes={'helmet': True, 'vest': True}))
-            continue
-        if helmet is not False and vest is not False:
-            counts['unknown'] += 1
+                confidence=min(decision.helmet_conf, decision.vest_conf), attributes={'helmet': helmet, 'vest': vest}))
             continue
         counts['improper_attire'] += 1
         counts['no_helmet'] += helmet is False
