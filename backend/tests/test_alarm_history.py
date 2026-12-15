@@ -95,10 +95,14 @@ class AlarmHistoryTests(unittest.TestCase):
             self.assertEqual(task.alarm_counts,{'fire':2,'smoke':2})
             self.assertEqual([a['cycle_index'] for a in task.alarm_records],[1,1,2,2])
             self.assertEqual(next(m['scope'] for m in packet['output']['statistics'] if m['key']=='fire_alarm_events'),'task_total')
+            # 未停止的同一输入源会复用当前后台任务，停止后才建立独立任务。
+            self.assertIs(manager.create(task.request), task)
+            manager.finish(task,'stopped')
             other=manager.create(task.request)
+            self.assertNotEqual(other.id, task.id)
             self.assertEqual(other.alarm_counts,{'fire':0,'smoke':0})
             self.assertEqual(other.alarm_records,[])
-            manager.finish(other,'stopped'); manager.finish(task,'stopped')
+            manager.finish(other,'stopped')
 
     def test_camera_uses_wall_clock_and_independent_counts(self):
         with tempfile.TemporaryDirectory() as tmp:

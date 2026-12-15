@@ -39,7 +39,7 @@ defineExpose({ open })
       <div class="modal-heading"><h2><Settings2 :size="19" />全局设置</h2><button type="button" class="icon-button" aria-label="关闭全局设置" @click="dialog?.close()"><X :size="18" /></button></div>
       <label class="modal-label" for="evidence-directory">巡检与违规记录保存位置</label>
       <input id="evidence-directory" v-model="directory" :disabled="busy || !real || runningCount > 0" placeholder="例如 D:\AnTongRecords" autocomplete="off" />
-      <p class="modal-hint">填写后端主机上的完整目录。保存后，巡检历史与违规审阅都切换至新目录，原目录记录保留在原处。</p>
+      <p class="modal-hint">填写后端主机上的完整目录。保存后，巡检历史与违规记录都切换至新目录，原目录记录保留在原处。</p>
       <p v-if="runningCount" class="modal-hint">请先停止所有分析任务，再修改目录。</p>
       <p v-if="error" class="global-settings-error" role="alert">{{ error }}</p>
       <p v-if="saved" role="status">设置已保存</p>

@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { restoreServerTask } from '../src/backgroundTasks.ts'
+import { restoreServerTask, staleAnalysisFrame, taskRecovery, taskStatusLabel } from '../src/backgroundTasks.ts'
 import type { ServerTask } from '../src/backgroundTasks.ts'
-import { normalizeSettings, emptyStats } from '../src/lib.ts'
+import { defaultDisplaySettings, normalizeSettings, emptyStats } from '../src/lib.ts'
 import { api, ApiError } from '../src/api.ts'
 import type { Source, TaskState } from '../src/types.ts'
 
@@ -92,4 +92,141 @@ test('刷新时保留用户配置的后端地址，损坏或非HTTP地址不恢�
   assert.deepEqual(readBackendConnection(storage),{mode:'api',baseUrl:'http://127.0.0.1:8001'})
   assert.equal(readBackendConnection({getItem:()=>'{broken'}),null)
   assert.equal(readBackendConnection({getItem:()=>JSON.stringify({mode:'api',baseUrl:'file:///tmp'})}),null)
+})
+
+test('摄像头断流与结果订阅中断分别显示，恢复后保留原任务和统计', () => {
+  const { source, task, snapshot } = fixture()
+  restoreServerTask(task, source, { ...snapshot, reconnect_attempt: 3 })
+  assert.equal(task.status, 'running')
+  assert.equal(taskStatusLabel(task), '结果重连中')
+  task.streamConnected = true
+  assert.equal(taskStatusLabel(task), '摄像头重连中')
+  assert.equal(task.reconnectAttempt, 3)
+  assert.equal(task.violationRecords, 3)
+  restoreServerTask(task, source, { ...snapshot, reconnect_attempt: 0, processed_frames: 121 })
+  assert.equal(task.taskId, snapshot.id)
+  assert.equal(taskStatusLabel(task), '分析中')
+  assert.equal(task.stats.frames, 121)
+  restoreServerTask(task, source, { ...snapshot, reconnect_attempt: 1, stop_requested: true })
+  assert.equal(taskStatusLabel(task), '正在停止')
+  assert.equal(task.reconnectAttempt, 0)
+})
+
+test('断流前的旧画面和异步解码中的旧帧不能在新片段回显', () => {
+  const { source, task, snapshot } = fixture()
+  restoreServerTask(task, source, snapshot)
+  task.streamConnected = true
+  task.frameImage = 'old frame'
+  task.detections = [{ id: 'old box' } as TaskState['detections'][number]]
+  task.history = [1, 2]
+  restoreServerTask(task, source, { ...snapshot, reconnect_attempt: 1 })
+  assert.equal(task.frameImage, undefined)
+  assert.deepEqual(task.detections, [])
+  assert.deepEqual(task.history, [1, 2])
+  assert.ok(staleAnalysisFrame(task, 1))
+  restoreServerTask(task, source, { ...snapshot, reconnect_attempt: 0, segment_index: 2 })
+  assert.equal(task.frameImage, undefined)
+  assert.ok(staleAnalysisFrame(task, 1))
+  assert.equal(staleAnalysisFrame(task, 2), false)
+  assert.equal(task.violationRecords, 3)
+})
+
+test('重新订阅或错过断流通知时不把同一任务的缓存帧当作实时画面', () => {
+  const { source, task, snapshot } = fixture()
+  restoreServerTask(task, source, snapshot)
+  task.frameImage = 'before viewer disconnect'
+  assert.ok(staleAnalysisFrame(task, 1))
+  restoreServerTask(task, source, snapshot)
+  assert.equal(task.frameImage, undefined)
+  task.streamConnected = true
+  task.frameImage = 'before camera disconnect'
+  restoreServerTask(task, source, { ...snapshot, segment_index: 2 })
+  assert.equal(task.frameImage, undefined)
+})
+
+test('任务重试显示原因与间隔，原任务恢复后不再显示旧帧或故障提示', () => {
+  const { source, task, snapshot } = fixture()
+  restoreServerTask(task, source, snapshot)
+  task.streamConnected = true
+  task.frameImage = 'old frame'
+  task.history = [1, 2, 3]
+  const failure = { ...snapshot, task_retry_attempt: 2, task_retry_delay_s: 4, task_retry_error: '模型推理失败' }
+  restoreServerTask(task, source, failure)
+  assert.equal(taskStatusLabel(task), '任务重试中')
+  assert.equal(task.status, 'running')
+  assert.deepEqual(task.taskRetry, { attempt: 2, delaySeconds: 4, error: '模型推理失败' })
+  assert.equal(task.taskId, snapshot.id)
+  assert.equal(task.frameImage, undefined)
+  assert.ok(staleAnalysisFrame(task, 1))
+  assert.equal(task.error, undefined)
+  restoreServerTask(task, source, { ...failure, reconnect_attempt: 1 })
+  assert.equal(taskRecovery(task), 'camera')
+  task.streamConnected = false
+  assert.equal(taskRecovery(task), 'results')
+  task.streamConnected = true
+  restoreServerTask(task, source, { ...snapshot, task_retry_attempt: 0, segment_index: 2 })
+  assert.equal(task.taskRetry, undefined)
+  assert.equal(taskStatusLabel(task), '分析中')
+  assert.equal(task.violationRecords, 3)
+  assert.deepEqual(task.history, [1, 2, 3])
+  assert.ok(staleAnalysisFrame(task, 1))
+  assert.equal(staleAnalysisFrame(task, 2), false)
+})
+
+test('文件任务重试保留暂停及进度，自动分段不视为用户跳转', () => {
+  const { source, task, snapshot } = fixture()
+  source.kind = 'file'
+  const file: ServerTask = { ...snapshot, source_type: 'file', duration_s: 180, paused: true }
+  restoreServerTask(task, source, file)
+  task.streamConnected = true
+  task.frameImage = 'interrupted'
+  restoreServerTask(task, source, { ...file, task_retry_attempt: 1 })
+  assert.equal(taskStatusLabel(task), '任务重试中')
+  assert.equal(task.playbackPaused, true)
+  assert.equal(task.resultMediaTime, 15)
+  assert.equal(task.frameImage, undefined)
+  assert.ok(staleAnalysisFrame(task, 1))
+  restoreServerTask(task, source, { ...file, paused: false, segment_index: 2 })
+  assert.equal(task.hasSeek, false)
+  assert.ok(staleAnalysisFrame(task, 1))
+  assert.equal(staleAnalysisFrame(task, 2), false)
+  assert.equal(taskStatusLabel(task), '分析中')
+})
+
+test('本机摄像头收到任务重试和恢复通知时不覆盖标记与算法配置', () => {
+  const { source, task, snapshot } = fixture()
+  source.deviceId = 'local-test'
+  const local = { ...snapshot, background: false, source_id: 'local-test' }
+  restoreServerTask(task, source, local)
+  task.streamConnected = true
+  task.display = defaultDisplaySettings()
+  task.display.classes.compliant_attire!.boxes = false
+  const originalDraft = task.draft
+  restoreServerTask(task, source, { ...local, task_retry_attempt: 1 })
+  assert.equal(taskStatusLabel(task), '任务重试中')
+  assert.equal(task.background, false)
+  assert.ok(staleAnalysisFrame(task, 1))
+  restoreServerTask(task, source, { ...local, segment_index: 2 })
+  assert.equal(taskStatusLabel(task), '分析中')
+  assert.equal(task.display.classes.compliant_attire!.boxes, false)
+  assert.equal(task.draft, originalDraft)
+  assert.equal(staleAnalysisFrame(task, 2), false)
+})
+
+test('停止、结束及不可恢复的实际错误优先于过期的重试信息', () => {
+  const { source, task, snapshot } = fixture()
+  const retry = { ...snapshot, task_retry_attempt: 3, task_retry_error: '推理失败' }
+  restoreServerTask(task, source, retry)
+  task.streamConnected = true
+  assert.equal(taskStatusLabel(task), '任务重试中')
+  restoreServerTask(task, source, { ...retry, stop_requested: true })
+  assert.equal(taskStatusLabel(task), '正在停止')
+  assert.equal(task.taskRetry, undefined)
+  restoreServerTask(task, source, { ...retry, status: 'finished', reason: 'stopped' })
+  assert.equal(taskStatusLabel(task), '已停止')
+  assert.equal(task.taskRetry, undefined)
+  restoreServerTask(task, source, { ...retry, status: 'error', error: '任务已终止' })
+  assert.equal(taskStatusLabel(task), '任务异常')
+  assert.equal(task.error, '任务已终止')
+  assert.equal(task.taskRetry, undefined)
 })

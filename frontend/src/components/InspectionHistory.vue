@@ -5,7 +5,7 @@ import { api } from '../api'
 import type { InspectionPage, ViolationRecord } from '../types'
 
 const props = defineProps<{ baseUrl: string }>()
-const emit = defineEmits<{ review: [record: ViolationRecord] }>()
+const emit = defineEmits<{ evidence: [record: ViolationRecord] }>()
 const filters = ref({ source: '', date: '', task_id: '' })
 const result = ref<InspectionPage>()
 const pages = computed(() => Math.max(1, Math.ceil((result.value?.total || 0) / (result.value?.page_size || 30))))
@@ -30,11 +30,11 @@ async function load(page = 1, reset = false) {
     error.value = e instanceof Error ? e.message : '无法读取巡检记录'
   } finally { busy.value = false }
 }
-async function review(id: string) {
+async function viewEvidence(id: string) {
   busy.value = true
   error.value = ''
   try {
-    emit('review', await api.violation(props.baseUrl, id))
+    emit('evidence', await api.violation(props.baseUrl, id))
   } catch (e) {
     error.value = e instanceof Error ? e.message : '无法读取违规证据'
   } finally { busy.value = false }
@@ -44,15 +44,15 @@ onMounted(() => load())
 
 <template>
   <section class="inspection-history" aria-label="增量1巡检历史">
-    <form class="review-filters" @submit.prevent="load(1, true)">
+    <form class="inspection-filters" @submit.prevent="load(1, true)">
       <label>输入源编号<input v-model.trim="filters.source" placeholder="全部输入源" /></label>
       <label>巡检执行日<input v-model="filters.date" type="date" /></label>
       <label>任务 ID<input v-model.trim="filters.task_id" placeholder="全部任务" /></label>
       <button type="submit" class="primary-button" :disabled="busy">筛选</button>
       <button type="button" class="secondary-button" :disabled="busy" @click="load(result?.page)"><RefreshCw :size="14" />重新加载</button>
     </form>
-    <p v-if="error" class="review-error" role="alert">{{ error }}</p>
-    <p v-if="busy" role="status" class="review-intro">正在读取记录…</p>
+    <p v-if="error" class="inspection-error" role="alert">{{ error }}</p>
+    <p v-if="busy" role="status" class="inspection-intro">正在读取记录…</p>
     <template v-if="result">
       <div class="inspection-summary">
         <span>完成巡检 <b>{{ result.totals.completed }}</b> 次</span>
@@ -63,7 +63,7 @@ onMounted(() => load())
         <span>违规 <b>{{ result.totals.improper_attire }}</b> 人次</span>
         <span>待确认 <b>{{ result.totals.unknown }}</b> 人次</span>
       </div>
-      <p class="review-intro">按执行日筛选。实采不足 8 帧或最后一个采样时段无画面时，巡检未完成，不计入人数汇总。汇总按算法结果统计，同一人在不同巡检中分别计数。两项均缺只计 1 人，待确认不计违规。点击任务 ID 可筛选该任务。</p>
+      <p class="inspection-intro">按执行日筛选。实采不足 8 帧或最后一个采样时段无画面时，巡检未完成，不计入人数汇总。汇总按算法结果统计，同一人在不同巡检中分别计数。两项均缺只计 1 人，待确认不计违规。点击任务 ID 可筛选该任务。</p>
       <div v-if="result.items.length" class="inspection-scroll">
         <table aria-label="巡检明细">
           <thead><tr>
@@ -78,7 +78,7 @@ onMounted(() => load())
               </td>
               <td>{{ row.inspection.collected }} / {{ row.inspection.expected }}<small>{{ row.inspection.status === 'incomplete' ? '未完成' : '已完成' }}</small></td>
               <td v-for="(_, key) in columns" :key="key" :class="{ violation: key === 'improper_attire' && row.statistics?.improper_attire }">{{ row.statistics?.[key] ?? '—' }}</td>
-              <td><button v-if="row.violation_id" type="button" class="text-button" :disabled="busy" @click="review(row.violation_id)">查看证据</button><span v-else>—</span></td>
+              <td><button v-if="row.violation_id" type="button" class="text-button" :disabled="busy" @click="viewEvidence(row.violation_id)">查看证据</button><span v-else>—</span></td>
             </tr>
           </tbody>
           <tfoot><tr>
@@ -87,8 +87,8 @@ onMounted(() => load())
           </tr></tfoot>
         </table>
       </div>
-      <p v-else class="review-empty">暂无符合条件的巡检记录</p>
-      <div class="review-pagination">
+      <p v-else class="inspection-empty">暂无符合条件的巡检记录</p>
+      <div class="inspection-pagination">
         <button class="secondary-button" type="button" :disabled="busy || result.page <= 1" @click="load(result.page - 1)"><ChevronLeft :size="14" />上一页</button>
         <span>共 {{ result.total }} 条 · {{ result.page }} / {{ pages }}</span>
         <button class="secondary-button" type="button" :disabled="busy || result.page >= pages" @click="load(result.page + 1)">下一页<ChevronRight :size="14" /></button>
@@ -99,8 +99,8 @@ onMounted(() => load())
 
 <style scoped>
 .inspection-history { display:flex; flex-direction:column; gap:12px; min-height:0; color:#654f5d; font-size:12px }
-.review-filters label { display:grid; gap:5px }
-.review-filters input { height:34px; padding:0 9px; border-radius:6px; border:1px solid var(--border); color:inherit; background:white }
+.inspection-filters label { display:grid; gap:5px }
+.inspection-filters input { height:34px; padding:0 9px; border-radius:6px; border:1px solid var(--border); color:inherit; background:white }
 .inspection-summary { display:flex; flex-wrap:wrap; align-items:baseline; gap:10px 24px; padding:14px; border-radius:8px; background:#fbf5f7 }
 .inspection-summary b { margin:0 4px; font-size:18px; color:var(--wine) }
 .inspection-scroll { overflow:auto; min-height:140px; border:1px solid var(--border); border-radius:8px }

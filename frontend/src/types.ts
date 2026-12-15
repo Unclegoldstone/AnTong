@@ -169,6 +169,8 @@ export interface IncrementSnapshot {
 export interface TaskState {
   background?: boolean
   streamConnected?: boolean
+  reconnectAttempt?: number
+  taskRetry?: { attempt: number; delaySeconds: number; error: string }
   speakerStatus?: SpeakerJob | null
   violationRecords?: number
   recordingError?: string | null
@@ -361,5 +363,4 @@ export interface ViolationRecord {
   model_version: string | null
   timestamp: { value: string | null; source: 'ocr' | 'system_fallback' | 'unrecognized'; ocr_text: string; confidence: number | null; error: string | null }
   output: IncrementOutput
-  review: { status: string; note: string; updated_at: string | null; revision: number; history: {from: string;to: string;note: string;at: string}[] }
 }

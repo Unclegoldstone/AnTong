@@ -58,12 +58,10 @@ export const api = {
     })),
   violationOverview: (base: string, id: string) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/overview',
   violationPerson: (base: string, id: string, index: number) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/people/'+index,
-  violations: (base: string, filters: {source: string;date: string;increment: string;status: string;category: string;page: number}) => request<{items: ViolationRecord[];total: number}>(base, '/api/v1/violations?' + new URLSearchParams(Object.entries(filters).map(([key,value])=>[key,String(value)])).toString()),
+  violations: (base: string, filters: {source: string;date: string;increment: string;category: string;page: number}) => request<{items: ViolationRecord[];total: number}>(base, '/api/v1/violations?' + new URLSearchParams(Object.entries(filters).map(([key,value])=>[key,String(value)])).toString()),
   violationOptions: (base: string) => request<{sources:{source_code:string;source_name:string}[];dates:string[];increments:string[]}>(base, '/api/v1/violations/options'),
   violation: (base: string, id: string) => request<ViolationRecord>(base, '/api/v1/violations/'+encodeURIComponent(id)),
   violationImage: (base: string, id: string) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/image',
-  violationMetadata: (base: string, id: string) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/metadata',
-  reviewViolation: (base: string, id: string, status: string, note: string, revision: number) => request<ViolationRecord>(base, '/api/v1/violations/'+encodeURIComponent(id)+'/review', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({status,note,revision})}),
   sources: (base: string) => request<Source[]>(base, '/api/v1/cameras'),
   increments: (base: string) => request<Increment[]>(base, '/api/v1/increments'),
   async start(base: string, source: Source, settings: Settings, algorithms: Settings[] = [settings], startPosition = 0) {

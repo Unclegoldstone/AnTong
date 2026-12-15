@@ -2,7 +2,10 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Cctv, Check, ChevronDown, CircleStop, Clock3, Expand, Eye, FileVideo, FolderOpen, Info, Layers3, Link2, LoaderCircle, MapPin, Maximize2, Pause, Play, Plus, RefreshCw, ScanEye, Search, Settings, Settings2, SlidersHorizontal, SquareDashed, Trash2, Unplug, Video, Volume2, VolumeX, X } from 'lucide-vue-next'
 import GlobalSettings from './components/GlobalSettings.vue'
-import ViolationReview from './components/ViolationReview.vue'
+import ViolationRecords from './components/ViolationRecords.vue'
+import InspectionHistory from './components/InspectionHistory.vue'
+import { openCameraPreview } from './cameraPreview'
+import { taskRecovery, taskStatusLabel } from './backgroundTasks'
 import DetectionOverlay from './components/DetectionOverlay.vue'
 import AnnotationSettings from './components/AnnotationSettings.vue'
 import SnapshotPanel from './components/SnapshotPanel.vue'
@@ -16,10 +19,9 @@ import type { Box, Mode, Source, Detection } from './types'
 const showAnalysisStatistics = false
 const networkPreview = ref('')
 const networkPreviewPaused = ref(false)
-let resumeNetworkPreview: (() => void) | null = null
+let preview: ReturnType<typeof openCameraPreview> | undefined
 const networkPreviewError = ref('')
-let networkPreviewSocket: WebSocket | null = null
-let networkPreviewObjectUrl = ''
+
 
 const w = useWorkbench()
 const { batchBusy, startableCount, previewStream, cameraMessage, detectingCamera, mode, baseUrl, inputs, cameras, files, increments, selectedId, source, current, tasks, loading, connectionError, toast, runningCount, model, activeModel, locked } = w
@@ -83,58 +85,39 @@ const editorCode = ref('')
 const editorRecording = ref(true)
 const sourceEditorOpen = ref(false)
 const savingSource = ref(false)
-const violationReview = ref<InstanceType<typeof ViolationReview>>()
-watch(() => [source.value?.id, source.value?.streamUrl, current.value?.status, baseUrl.value, mode.value], () => {
-  networkPreviewSocket?.close()
-  networkPreviewSocket = null
-  resumeNetworkPreview = null
-  networkPreviewPaused.value = false
-  if (networkPreviewObjectUrl) URL.revokeObjectURL(networkPreviewObjectUrl)
-  networkPreviewObjectUrl = ''
-  networkPreview.value = ''; networkPreviewError.value = ''
-  const s = source.value
-  if (mode.value !== 'api' || !s?.streamUrl || ['starting', 'running', 'stopping'].includes(current.value?.status || '')) return
-  try {
-    const url = new URL(baseUrl.value.replace(/\/$/, '') + '/api/v1/camera-preview')
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-    const socket = new WebSocket(url.href)
-    networkPreviewSocket = socket
-    socket.binaryType = 'blob'
-    socket.onopen = () => socket.send(JSON.stringify({url:s.streamUrl, binary:true}))
-    socket.onmessage = async event => {
-      if (networkPreviewSocket !== socket) return
-      let pendingUrl = ''
-      try {
-        if (typeof event.data === 'string') {
-          const packet = JSON.parse(event.data)
-          if (packet.type === 'error') { networkPreviewError.value = packet.error; return }
-          return
-        }
-        pendingUrl = URL.createObjectURL(event.data)
-        const image = new Image()
-        image.src = pendingUrl
-        await image.decode()
-        if (networkPreviewSocket !== socket) { URL.revokeObjectURL(pendingUrl); return }
-        const previous = networkPreviewObjectUrl
-        networkPreviewObjectUrl = pendingUrl
-        networkPreview.value = pendingUrl
-        if (current.value) { current.value.frameWidth = image.naturalWidth; current.value.frameHeight = image.naturalHeight }
-        await nextTick()
-        if (previous) URL.revokeObjectURL(previous)
-        const acknowledge = () => {
-          if (networkPreviewSocket === socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({type:'ack'}))
-        }
-        if (networkPreviewPaused.value) resumeNetworkPreview = acknowledge
-        else acknowledge()
-      } catch {
-        if (pendingUrl && pendingUrl !== networkPreviewObjectUrl) URL.revokeObjectURL(pendingUrl)
-        if (networkPreviewSocket === socket) { networkPreviewError.value = '预览图像解码失败，请重新连接'; socket.close() }
-      }
-    }
-    socket.onerror = () => { if (networkPreviewSocket === socket) networkPreviewError.value = '无法连接预览服务，请确认已重启后端且服务地址正确' }
-  } catch { networkPreviewError.value = '后端服务地址无效' }
+const violationRecords = ref<InstanceType<typeof ViolationRecords>>()
+const inspectionDialog = ref<HTMLDialogElement>()
+const showingInspections = ref(false)
+
+watch(() => [source.value?.id, source.value?.streamUrl, current.value?.status, baseUrl.value, mode.value], (_, __, onCleanup) => {
+  const input = source.value
+  const task = current.value
+  // One preview for the selected camera only. The task owns the reader while
+  // running, and a manual stop must cancel all retries for that camera.
+  if (mode.value !== 'api' || !input?.streamUrl || !task || task.status !== 'idle') return
+  preview = openCameraPreview(baseUrl.value, input.streamUrl, {
+    onImage(url, width, height) {
+      networkPreview.value = url
+      networkPreviewError.value = ''
+      task.frameWidth = width
+      task.frameHeight = height
+      mediaRatio.value = width / height
+    },
+    onRetry(attempt) {
+      if (networkPreviewPaused.value) return
+      networkPreview.value = ''
+      networkPreviewError.value = '摄像头预览中断，正在进行第 ' + attempt + ' 次重连'
+    },
+    onFailure(message) { networkPreviewError.value = message },
+  })
+  onCleanup(() => {
+    preview?.close()
+    preview = undefined
+    networkPreview.value = ''
+    networkPreviewError.value = ''
+    networkPreviewPaused.value = false
+  })
 })
-onUnmounted(() => { networkPreviewSocket?.close(); if (networkPreviewObjectUrl) URL.revokeObjectURL(networkPreviewObjectUrl) })
 const editorKind = ref<'file' | 'camera'>('file')
 const editorContent = ref('')
 const editorCameraMode = ref<'url' | 'list'>('url')
@@ -281,7 +264,6 @@ const timeTimer = setInterval(() => { localNow.value = new Date() }, 1000)
 onUnmounted(() => clearInterval(timeTimer))
 const dateText = computed(() => localNow.value.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).replaceAll('/', '.'))
 const timeText = computed(() => localNow.value.toLocaleTimeString('zh-CN', { hour12: false }))
-const taskLabels = { idle: '待启动', starting: '正在启动', running: '分析中', stopping: '正在停止', finished: '已停止', error: '任务异常' }
 const modelChanged = computed(() => current.value && JSON.stringify(current.value.draft) !== JSON.stringify(current.value.settings))
 const isProcessed = computed(() => mode.value === 'api' && !!current.value?.frameImage)
 const processingPending = computed(() => mode.value === 'api' && !!current.value && ['running', 'starting'].includes(current.value.status) && !current.value.frameImage && !current.value.playbackPaused)
@@ -301,7 +283,18 @@ const chartPoints = computed(() => {
   const max = Math.max(2, ...history)
   return history.map((value, i) => `${10 + (i / 29) * 290},${67 - (value / max) * 50}`).join(' ')
 })
-const taskStatus = computed(() => current.value?.background && current.value.status === 'running' && current.value.streamConnected === false ? '结果重连中' : current.value?.completionReason === 'eof' ? '已完成' : current.value ? taskLabels[current.value.status] : '未选择')
+const taskStatus = computed(() => current.value ? taskStatusLabel(current.value) : '未选择')
+const recovery = computed(() => taskRecovery(current.value))
+const reconnecting = computed(() => !!recovery.value)
+const cameraPlaybackLabel = computed(() => {
+  if (recovery.value === 'task') return taskStatus.value
+  if (reconnecting.value || networkPreviewError.value) return '重连中'
+  if (networkPreviewPaused.value || current.value?.playbackPaused) return '画面已暂停'
+  if (current.value?.status === 'finished') return '已停止'
+  if (current.value?.status === 'error') return '任务异常'
+  if (processingPending.value) return '等待画面'
+  return '实时画面'
+})
 
 function changeModel() {
   drawingZone.value = false; zonePoints.value = []
@@ -342,7 +335,7 @@ function metadata() {
 async function togglePlayback() {
   if (networkPreview.value && current.value?.status !== 'running') {
     networkPreviewPaused.value = !networkPreviewPaused.value
-    if (!networkPreviewPaused.value) { const resume = resumeNetworkPreview; resumeNetworkPreview = null; resume?.() }
+    preview?.setPaused(networkPreviewPaused.value)
     return
   }
   if (mode.value === 'api' && current.value?.status === 'running') { w.toggleProcessingPlayback(); return }
@@ -473,7 +466,8 @@ function onMediaError() {
       <div class="header-right">
         <span class="header-clock">{{ dateText }} <b>{{ timeText }}</b></span>
         <span class="header-divider"></span>
-        <button class="connection-button" :disabled="mode !== 'api'" @click="violationReview?.open()"><FolderOpen :size="15" />违规审阅与巡检</button>
+        <button type="button" class="connection-button history-button" aria-label="巡检历史" :disabled="mode !== 'api'" @click="showingInspections = true; inspectionDialog?.showModal()"><Clock3 :size="15" /><span>巡检历史</span></button>
+        <button type="button" class="connection-button records-button" :disabled="mode !== 'api'" @click="violationRecords?.open()"><FolderOpen :size="15" />违规记录</button>
         <button class="connection-button" @click="openConnection"><span class="status-dot" :class="mode === 'mock' ? 'amber' : connectionError ? 'red' : 'green'"></span>{{ mode === 'mock' ? '演示模式' : connectionError ? '连接异常' : '后端已连接' }}<ChevronDown :size="14" /></button>
         <button type="button" class="icon-button global-settings-button" aria-label="全局设置" title="全局设置" @click="globalSettings?.open()"><Settings :size="21" /></button>
       </div>
@@ -501,7 +495,7 @@ function onMediaError() {
           <div v-if="connectionError" class="source-error"><p>{{ connectionError }}</p><button class="text-button" @click="w.refresh">重新连接</button></div>
           <div v-if="!visibleInputs.length" class="files-empty"><Video :size="25" /><span>{{ search ? '没有匹配的输入源' : '还没有输入源' }}</span><button class="text-button" @click="openSourceEditor()">添加并配置输入源</button></div>
           <div v-for="input in visibleInputs" :key="input.id" class="input-instance" :class="{ selected: selectedId === input.id }">
-            <button class="input-select" @click="w.select(input)"><Cctv v-if="input.kind === 'camera'" :size="19" /><FileVideo v-else :size="19" /><span><b>{{ input.name }}</b><small>{{ input.kind === 'camera' ? '摄像头' : input.file?.name }}{{ input.loop ? ' · 循环' : '' }}</small><small>{{ tasks[input.id]?.completionReason === 'eof' ? '已完成' : taskLabels[tasks[input.id]?.status || 'idle'] }} · {{ input.incrementIds?.length || 0 }} 个增量<span v-if="tasks[input.id]?.cycleIndex && input.loop"> · 第 {{ tasks[input.id]?.cycleIndex }} 轮</span></small></span></button>
+            <button class="input-select" @click="w.select(input)"><Cctv v-if="input.kind === 'camera'" :size="19" /><FileVideo v-else :size="19" /><span><b>{{ input.name }}</b><small>{{ input.kind === 'camera' ? '摄像头' : input.file?.name }}{{ input.loop ? ' · 循环' : '' }}</small><small>{{ taskStatusLabel(tasks[input.id]) }} · {{ input.incrementIds?.length || 0 }} 个增量<span v-if="tasks[input.id]?.cycleIndex && input.loop"> · 第 {{ tasks[input.id]?.cycleIndex }} 轮</span></small></span></button>
             <div class="input-actions"><button class="icon-button" :aria-label="'编辑 ' + input.name" :disabled="['running', 'starting', 'stopping'].includes(tasks[input.id]?.status || '')" @click="openSourceEditor(input)"><Settings2 :size="14" /></button><button class="icon-button" :aria-label="'删除 ' + input.name" :disabled="['running', 'starting', 'stopping'].includes(tasks[input.id]?.status || '')" @click="w.removeInput(input.id)"><X :size="14" /></button></div>
           </div>
         </div>
@@ -511,36 +505,50 @@ function onMediaError() {
       <!-- B 栏：显示当前选中源；切换画面不停止其他输入源的任务。 -->
       <section class="center-panel" aria-label="视频与分析结果" tabindex="0">
         <div class="video-card panel">
-          <div class="video-heading"><div><span class="live-dot" :class="{ active: current?.status === 'running' }"></span><h2>{{ source?.name || '请选择输入源' }}</h2><span v-if="source" class="source-type">{{ source.kind === 'camera' ? '摄像头' : '本地视频' }}</span></div><button class="icon-button" aria-label="全屏播放" :disabled="!source" @click="fullScreen"><Expand :size="17" /></button></div>
+          <div class="video-heading"><div><span class="live-dot" :class="{ active: current?.status === 'running' && !reconnecting, reconnecting }"></span><h2>{{ source?.name || '请选择输入源' }}</h2><span v-if="source" class="source-type">{{ source.kind === 'camera' ? '摄像头' : '本地视频' }}</span></div><button class="icon-button" aria-label="全屏播放" :disabled="!source" @click="fullScreen"><Expand :size="17" /></button></div>
           <div ref="playerContainer" class="player-container">
             <div class="video-mat">
               <div ref="frame" class="video-frame" :class="{ drawing: drawing || drawingZone }" :style="{ aspectRatio: mediaRatio, '--media-ratio': mediaRatio }" @pointerdown="drawDown" @pointermove="drawMove" @pointerup="drawUp" @pointercancel="cancelDraw" @lostpointercapture="cancelDraw" @dragstart.prevent>
-                <img v-if="isProcessed" class="processed-frame" :draggable="false" :src="current?.frameImage" alt="真实模型已处理的视频帧" />
-                <img v-else-if="networkPreview" class="processed-frame" :src="networkPreview" alt="网络摄像头实时预览" /><div v-else-if="networkPreviewError" class="video-placeholder"><h3>摄像头预览失败</h3><p>{{ networkPreviewError }}</p></div><div v-else-if="processingPending" class="video-placeholder"><LoaderCircle class="spin" :size="38" /><h3>{{ current?.seeking ? '正在定位推理位置' : '正在准备真实推理' }}</h3><p>处理完成后显示对应帧与标记</p></div>
-                <div v-else-if="mode === 'api' && current?.status === 'running' && current.playbackPaused && !current.frameImage" class="video-placeholder"><Pause :size="38" /><h3>分析已暂停</h3><p>已定位至 {{ displayedTime.toFixed(1) }} 秒，点击播放后从此处推理</p></div>
+                <div v-if="reconnecting" class="video-placeholder recovery-message" role="status">
+                  <LoaderCircle class="spin" :size="35" />
+                  <h3 v-if="recovery === 'results'">正在连接分析结果</h3>
+                  <template v-else-if="recovery === 'camera'"><h3>摄像头连接中断</h3><p>第 {{ current?.reconnectAttempt }} 次自动重连，画面恢复后将继续分析</p></template>
+                  <template v-else-if="current?.taskRetry">
+                    <h3>{{ current.taskRetry.error || '分析任务异常' }}</h3>
+                    <p>第 {{ current.taskRetry.attempt }} 次自动重试<span v-if="current.taskRetry.delaySeconds"> · 本次间隔 {{ current.taskRetry.delaySeconds }} 秒</span>
+                      <template v-if="source?.kind === 'file' && current.playbackPaused"><br />视频已暂停，点击播放继续分析</template>
+                    </p>
+                  </template>
+                </div>
+                <img v-else-if="isProcessed" class="processed-frame" :draggable="false" :src="current?.frameImage" alt="真实模型已处理的视频帧" />
+                <img v-else-if="networkPreview" class="processed-frame" :src="networkPreview" alt="网络摄像头实时预览" /><div v-else-if="networkPreviewError" class="video-placeholder" role="status"><h3>{{ networkPreviewError }}</h3></div>
+                <div v-else-if="source?.streamUrl && current?.status === 'finished'" class="video-placeholder"><h3>分析已停止</h3></div>
+                <div v-else-if="source?.streamUrl && current?.status === 'error'" class="video-placeholder"><h3>分析异常</h3></div>
+                <div v-else-if="processingPending" class="video-placeholder"><LoaderCircle class="spin" :size="38" /><h3>{{ current?.seeking ? '正在定位推理位置' : '正在准备真实推理' }}</h3><p>处理完成后显示对应帧与标记</p></div>
+                <div v-else-if="mode === 'api' && current?.status === 'running' && current.playbackPaused && !current.frameImage" class="video-placeholder"><Pause :size="38" /><template v-if="source?.kind === 'camera'"><h3>画面已暂停</h3><p>后台分析仍在运行，点击播放查看最新画面</p></template><template v-else><h3>分析已暂停</h3><p>已定位至 {{ displayedTime.toFixed(1) }} 秒，点击播放后从此处推理</p></template></div>
                 <IndustrialScene v-else-if="source?.kind === 'camera' && mode === 'mock' && source.online" />
                 <video :draggable="false" v-else-if="source && hasPlayableUrl" ref="video" :key="source.id" :src="source.deviceId ? undefined : source.url" :loop="!!source.loop" :muted="muted" playsinline preload="metadata" @loadedmetadata="metadata" @timeupdate="mediaTime = video?.currentTime || 0" @play="playing = true" @pause="playing = false" @error="onMediaError" @ended="playing = false"></video>
                 <div v-else class="video-placeholder"><Unplug v-if="source && !source.online" :size="42" :stroke-width="1.2" /><Video v-else :size="42" :stroke-width="1.2" /><h3>{{ !source ? '等待视频输入' : !source.online ? '摄像头已离线' : '等待可播放的视频流' }}</h3><p>{{ !source ? '从左侧选择摄像头，或导入本地视频' : !source.online ? '请检查设备连接，或选择其他输入源' : source.streamUrl ? '正在连接网络摄像头，请稍候' : '请选择摄像头或填写 RTSP URL 地址' }}</p></div>
                 <div v-if="mediaError && !isProcessed && !processingPending" class="media-error"><Info :size="22" /><span>{{ mediaError }}</span></div>
                 <div v-if="showOverlay && current?.display?.frameInfo !== false && source?.kind === 'camera' && mode === 'mock' && source.online" class="scene-top"><span><span class="status-dot green"></span>模拟场景 / 非真实摄像头</span><time>{{ dateText }} {{ timeText }}</time></div>
                 <div v-if="showOverlay && current?.display?.frameInfo !== false && source?.kind === 'camera' && mode === 'mock' && source.online" class="scene-location"><MapPin :size="13" />{{ source.location }}<span>{{ source.id }}</span></div>
-                <div v-if="displayedRoi && (drawing || (showOverlay && current?.display?.roi !== false))" class="roi-box" :style="boxStyle(displayedRoi)"><span>检测区域</span></div>
+                <div v-if="!reconnecting && displayedRoi && (drawing || (showOverlay && current?.display?.roi !== false))" class="roi-box" :style="boxStyle(displayedRoi)"><span>检测区域</span></div>
                 <svg v-if="drawingZone" class="danger-polygon-overlay" viewBox="0 0 100 100" preserveAspectRatio="none">
                   <polygon v-for="(zone,i) in zonePreview" :key="i" :points="zone.points.map(p=>p.map(v=>v*100).join(',')).join(' ')" fill="#eab308" fill-opacity=".12" stroke="#eab308" stroke-width="2" vector-effect="non-scaling-stroke" />
                   <polyline :points="zonePoints.map(p=>p.map(v=>v*100).join(',')).join(' ')" fill="none" stroke="#dc2626" stroke-width="2" vector-effect="non-scaling-stroke" />
                   <circle v-for="(p,i) in zonePoints" :key="i" :cx="p[0]*100" :cy="p[1]*100" r=".5" fill="#dc2626" />
                 </svg>
-                <DetectionOverlay v-if="!isProcessed && !drawingZone" :detections="zonePreviewDetections" :display="current?.display" />
-                <DetectionOverlay :detections="detections" :display="current?.display" />
-                <div v-if="isProcessed && showOverlay && current?.display?.frameInfo !== false" class="scene-top"><span><span class="status-dot green"></span>真实模型推理</span><time>{{ source?.loop ? '第 ' + (current?.cycleIndex || 1) + ' 轮 · ' : '' }}帧 {{ source?.kind === 'file' && current?.mediaFrameIndex !== undefined ? current.mediaFrameIndex + 1 : current?.stats.frames }}{{ source?.deviceId ? '' : ' / ' + current?.totalFrames }} · {{ clock(mediaTime) }}</time></div>
+                <DetectionOverlay v-if="!reconnecting && !isProcessed && !drawingZone" :detections="zonePreviewDetections" :display="current?.display" />
+                <DetectionOverlay v-if="!reconnecting" :detections="detections" :display="current?.display" />
+                <div v-if="!reconnecting && isProcessed && showOverlay && current?.display?.frameInfo !== false" class="scene-top"><span><span class="status-dot green"></span>真实模型推理</span><time>{{ source?.loop ? '第 ' + (current?.cycleIndex || 1) + ' 轮 · ' : '' }}帧 {{ source?.kind === 'file' && current?.mediaFrameIndex !== undefined ? current.mediaFrameIndex + 1 : current?.stats.frames }}{{ source?.deviceId ? '' : ' / ' + current?.totalFrames }} · {{ clock(mediaTime) }}</time></div>
                 <div v-if="drawing" class="draw-instruction">在画面上按住并拖动，绘制矩形检测区域</div>
               </div>
             </div>
-            <div class="playback-bar"><button class="icon-button" :disabled="networkPreview ? false : current?.seeking || (mode === 'api' && current?.status === 'running' ? false : isProcessed ? true : !hasPlayableUrl || !!mediaError || processingPending)" :aria-label="(networkPreview ? !networkPreviewPaused : playing) ? '暂停视频' : '播放视频'" @click="togglePlayback"><Pause v-if="networkPreview ? !networkPreviewPaused : playing" :size="17" fill="currentColor" /><Play v-else :size="17" fill="currentColor" /></button><span class="playback-time">{{ hasPlayableUrl ? clock(displayedTime) : 'LIVE' }}</span><input v-if="source?.kind === 'file'" aria-label="视频进度" class="seek-bar" type="range" min="0" :max="mediaDuration || 1" step="0.1" :value="displayedTime" :disabled="!mediaDuration || current?.preparing || ['starting', 'stopping'].includes(current?.status || '')" @input="previewVideoSeek" @change="commitVideoSeek" @pointercancel="draggingProgress = false" /><span v-else class="live-track"><i></i></span><span class="duration">{{ source?.kind === 'file' ? clock(mediaDuration) : networkPreviewPaused || current?.playbackPaused ? '画面已暂停' : '实时画面' }}</span><button class="icon-button" :disabled="!hasPlayableUrl || isProcessed" :aria-label="muted ? '开启声音' : '静音'" @click="muted = !muted"><VolumeX v-if="muted" :size="17" /><Volume2 v-else :size="17" /></button><button class="icon-button" aria-label="视频全屏" :disabled="!source" @click="fullScreen"><Maximize2 :size="16" /></button></div>
+            <div class="playback-bar"><button class="icon-button" :disabled="networkPreview ? false : current?.seeking || (mode === 'api' && current?.status === 'running' ? false : isProcessed ? true : !hasPlayableUrl || !!mediaError || processingPending)" :aria-label="(networkPreview ? !networkPreviewPaused : playing) ? '暂停视频' : '播放视频'" @click="togglePlayback"><Pause v-if="networkPreview ? !networkPreviewPaused : playing" :size="17" fill="currentColor" /><Play v-else :size="17" fill="currentColor" /></button><span class="playback-time">{{ hasPlayableUrl ? clock(displayedTime) : 'LIVE' }}</span><input v-if="source?.kind === 'file'" aria-label="视频进度" class="seek-bar" type="range" min="0" :max="mediaDuration || 1" step="0.1" :value="displayedTime" :disabled="!mediaDuration || current?.preparing || ['starting', 'stopping'].includes(current?.status || '')" @input="previewVideoSeek" @change="commitVideoSeek" @pointercancel="draggingProgress = false" /><span v-else class="live-track"><i></i></span><span class="duration">{{ source?.kind === 'file' ? clock(mediaDuration) : cameraPlaybackLabel }}</span><button class="icon-button" :disabled="!hasPlayableUrl || isProcessed" :aria-label="muted ? '开启声音' : '静音'" @click="muted = !muted"><VolumeX v-if="muted" :size="17" /><Volume2 v-else :size="17" /></button><button class="icon-button" aria-label="视频全屏" :disabled="!source" @click="fullScreen"><Maximize2 :size="16" /></button></div>
           </div>
           <div v-if="drawingZone" class="zone-edit-toolbar"><span>逐点点击画面绘制多边形（{{zonePoints.length}}点）</span><button @click="zonePoints.pop()">撤销顶点</button><button :disabled="zonePoints.length<3" @click="saveZone">闭合并添加</button><button @click="drawingZone=false;zonePoints=[]">取消</button></div>
           <div v-if="returnToIncrementDialog" class="zone-edit-toolbar"><span>在视频画面中完成区域设置后返回参数弹窗</span><button type="button" @click="finishIncrementRegion">返回参数设置</button></div>
-          <div class="analysis-toolbar"><span class="analysis-badge" :class="current?.status"><span class="status-dot" :class="current?.status === 'running' ? 'green' : current?.status === 'error' ? 'red' : 'gray'"></span>{{ taskStatus }}</span><span class="active-model"><Layers3 :size="13" />{{ activeModel?.name || '未配置增量' }}</span><span class="toolbar-spacer"></span><button :class="['toolbar-button', { toggled: showOverlay }]" :aria-pressed="showOverlay" @click="showOverlay = !showOverlay"><Eye :size="14" />结果叠加</button><button class="toolbar-button" :class="{ toggled: drawing }" :disabled="!source || locked || !!mediaError" :aria-pressed="drawing" @click="beginRoi()"><SquareDashed :size="14" />{{ drawing ? '取消选择ROI' : '选择ROI' }}</button></div>
+          <div class="analysis-toolbar"><span class="analysis-badge" :class="reconnecting ? 'reconnecting' : current?.status"><span class="status-dot" :class="reconnecting ? 'amber' : current?.status === 'running' ? 'green' : current?.status === 'error' ? 'red' : 'gray'"></span>{{ taskStatus }}</span><span class="active-model"><Layers3 :size="13" />{{ activeModel?.name || '未配置增量' }}</span><span class="toolbar-spacer"></span><button :class="['toolbar-button', { toggled: showOverlay }]" :aria-pressed="showOverlay" @click="showOverlay = !showOverlay"><Eye :size="14" />结果叠加</button><button class="toolbar-button" :class="{ toggled: drawing }" :disabled="!source || locked || !!mediaError" :aria-pressed="drawing" @click="beginRoi()"><SquareDashed :size="14" />{{ drawing ? '取消选择ROI' : '选择ROI' }}</button></div>
           <div v-if="current?.error" class="error-banner"><Info :size="15" /><span>{{ current.error }}</span></div>
         </div>
 
@@ -568,7 +576,7 @@ function onMediaError() {
           <p v-if="mode === 'api' && source?.incrementIds?.some(id=>['increment_001_ppe','increment_003_danger_area'].includes(id)) && source.recordViolations !== false" class="recording-status">自动保存已开启 · 违规证据 {{ current?.violationRecords || 0 }} 条</p>
           <p v-if="current?.recordingError" class="export-error" role="alert">{{current.recordingError}}</p>
           <p class="export-video-note">导出完整视频并保留原音轨。增量1按巡检设置分析。结果保存至 outputs，成功后替换同名文件。</p>
-          <p><span class="status-dot" :class="current?.status === 'running' ? 'green' : 'gray'"></span>{{ locked ? '运行期间配置已锁定，停止后可修改' : '设置仅应用于当前选中的输入源' }}</p></div></section>
+          <p><span class="status-dot" :class="reconnecting ? 'amber' : current?.status === 'running' ? 'green' : 'gray'"></span>{{ locked ? '运行期间配置已锁定，停止后可修改' : '设置仅应用于当前选中的输入源' }}</p></div></section>
 
         <!-- 只展示当前增量返回的计数，避免引入累计、趋势或运行指标。 -->
         <section v-if="showAnalysisStatistics" class="statistics-card panel">
@@ -665,7 +673,14 @@ function onMediaError() {
               </div>
             </details>
 <div class="modal-footer"><button type="button" class="secondary-button" @click="incrementDialog?.close()">关闭</button><button type="button" class="primary-button" :disabled="locked" @click="saveIncrementSettings"><Check :size="15" />保存设置</button></div></template></dialog>
-    <ViolationReview ref="violationReview" :base-url="baseUrl" :display="current?.display" />
+    <dialog ref="inspectionDialog" class="modal inspection-history-modal" aria-labelledby="inspection-title" @close="showingInspections = false">
+      <div class="modal-heading">
+        <h2 id="inspection-title"><Clock3 :size="19" />增量 1 巡检历史</h2>
+        <button type="button" class="icon-button" aria-label="关闭巡检历史" @click="inspectionDialog?.close()"><X :size="18" /></button>
+      </div>
+      <InspectionHistory v-if="showingInspections" :base-url="baseUrl" @evidence="violationRecords?.open($event)" />
+    </dialog>
+    <ViolationRecords ref="violationRecords" :base-url="baseUrl" />
     <dialog ref="sourceDialog" class="modal source-config-modal" @close="sourceEditorOpen = false"><form @submit.prevent="saveSource"><div class="modal-heading"><h2>{{ editorId ? '编辑输入源' : '添加输入源' }}</h2><button type="button" class="icon-button" aria-label="关闭输入源设置" @click="sourceDialog?.close()"><X :size="18" /></button></div>
       <label class="modal-label" for="input-name">输入源名称</label><input id="input-name" v-model="editorName" maxlength="80" required />
       <label class="modal-label" for="source-code">源编号（保存目录）</label><input id="source-code" v-model="editorCode" maxlength="64" placeholder="留空自动生成，例如 source_001" /><label class="loop-option"><input v-model="editorRecording" type="checkbox" />自动保存增量1巡检和增量3违规记录</label><p class="modal-hint">增量1每次巡检保存统计，确认违规时另存图片。关闭后不保存巡检历史和违规证据。增量2暂不记录。OCR 读取完整画面顶部 20% 区域。</p>

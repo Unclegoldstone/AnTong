@@ -60,8 +60,15 @@ def build_output(observations, decisions, shape, **metadata):
     annotations = []
     for item, decision in zip(observations, decisions, strict=True):
         helmet, vest = decision.helmet, decision.vest
+        coords = tuple(max(0., min(1., x/size)) for x, size in zip(item.box, (width, height, width, height)))
+        if helmet is True and vest is True:
+            counts['compliant'] += 1
+            annotations.append(Annotation(id=f"f{metadata['frame_id']}-ppe-{decision.track_id}", coordinates=coords,
+                label='', class_name='compliant_attire', level='normal', color='#16a34a',
+                confidence=min(decision.helmet_conf, decision.vest_conf), attributes={'helmet': True, 'vest': True}))
+            continue
         if helmet is not False and vest is not False:
-            counts['compliant' if helmet and vest else 'unknown'] += 1
+            counts['unknown'] += 1
             continue
         counts['improper_attire'] += 1
         counts['no_helmet'] += helmet is False
@@ -74,7 +81,6 @@ def build_output(observations, decisions, shape, **metadata):
         if vest is False:
             reasons.append('未穿反光背心')
             support.append(decision.vest_conf)
-        coords = tuple(max(0., min(1., x/size)) for x, size in zip(item.box, (width, height, width, height)))
         annotations.append(Annotation(id=f"f{metadata['frame_id']}-ppe-{decision.track_id}", coordinates=coords,
             target_id=str(decision.track_id), label='、'.join(reasons), class_name='improper_attire',
             level='warning', confidence=min(support), attributes={'helmet': helmet, 'vest': vest}))

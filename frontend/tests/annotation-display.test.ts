@@ -26,7 +26,7 @@ test('文字、置信度、ID、框和填充可独立控制',()=>{
   assert.equal(annotationVisible(d,'danger_zone','fills'),false)
 })
 
-test('审阅复制旧配置补齐新类别，修改时不影响来源',()=>{
+test('复制旧显示配置时补齐新类别，修改时不影响来源',()=>{
   const original={lineWidth:3,labels:true,boxes:true,classes:{Person:{labels:false,boxes:true}}}
   const review=normalizeDisplaySettings(original)
   review.classes.Person!.boxes=false;review.enabled=false

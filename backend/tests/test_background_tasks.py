@@ -225,15 +225,285 @@ class BackgroundTaskTests(unittest.TestCase):
         self.assertFalse(second.worker.is_alive())
         self.assertTrue(all(camera.released for camera in FakeCamera.instances))
 
-    def test_background_failure_is_reported_and_capture_released(self):
-        task = self.start_camera()
-        self.wait_until(lambda: task.frames >= 1)
-        self.detector.fail = True
-        self.wait_until(lambda: task.done.is_set())
-        self.assertEqual(task.status, 'error')
-        self.assertIn('simulated inference failure', task.error)
-        self.assertTrue(FakeCamera.instances[0].released)
+    def test_inference_failure_retries_only_affected_camera_and_preserves_history(self):
+        fault = threading.Event()
+        original = self.detector.infer
+
+        def infer(*args, **kwargs):
+            if kwargs['camera_id'] == 'camera-input' and fault.is_set():
+                raise RuntimeError('worker failed for rtsp://user:secret@example.invalid/live')
+            output = original(*args, **kwargs)
+            if output.frame_id == 0:
+                output.alarms = [AlarmRecord(id='', kind='fire', event_id=1,
+                                             timestamp_ms=output.timestamp_ms, first_detected_ms=output.timestamp_ms)]
+            return output
+
+        with patch.object(self.detector, 'infer', infer), patch('runtime.manager.TASK_RETRY_DELAYS', (.02,)):
+            task = self.start_camera()
+            other = self.start_camera('other-input')
+            self.wait_until(lambda: task.latest_packet is not None and other.latest_packet is not None)
+            worker, session, other_session = task.worker, task.tracking_session, other.tracking_session
+            fault.set()
+            self.wait_until(lambda: task.snapshot()['task_retry_attempt'] > 0)
+            retry = task.snapshot()
+            self.assertEqual(retry['status'], 'running')
+            self.assertEqual(retry['reconnect_attempt'], 0)
+            self.assertTrue(retry['task_retry_error'])
+            self.assertNotIn('secret', json.dumps(retry))
+            self.assertIsNone(task.latest_packet)
+            self.assertTrue(session['closed'])
+            self.assertIs(self.start_camera(), task)
+            self.assertIs(task.worker, worker)
+            other_count = other.frames
+            self.wait_until(lambda: other.frames > other_count)
+            self.assertIs(other.tracking_session, other_session)
+            self.assertEqual(other.snapshot()['task_retry_attempt'], 0)
+
+            fault.clear()
+            self.wait_until(lambda: task.latest_packet is not None and not task.snapshot()['task_retry_attempt'])
+            recovered = task.snapshot()
+            self.assertIsNone(recovered['task_retry_error'])
+            self.assertEqual(recovered['task_retry_delay_s'], 0)
+            self.assertIsNot(task.tracking_session, session)
+            self.assertGreater(recovered['processed_frames'], retry['processed_frames'])
+            self.assertGreater(recovered['violation_records'], retry['violation_records'])
+            self.assertEqual(recovered['alarm_counts']['fire'], 1)
+            self.assertEqual(recovered['alarm_records'], retry['alarm_records'])
+            self.assertEqual(task.latest_packet['task_id'], retry['id'])
+            self.assertGreater(task.latest_packet['segment_index'], 1)
+
+    def test_persistent_analysis_failure_backs_off_and_stop_interrupts_wait(self):
+        task = self.manager.create(self.camera_request())
+        attempts = []
+
+        def fail(*args, **kwargs):
+            state = task.snapshot()
+            attempts.append((state['task_retry_attempt'], state['task_retry_delay_s']))
+            raise ValueError('simulated inference failure')
+
+        with patch.object(self.detector, 'infer', fail), patch('runtime.manager.TASK_RETRY_DELAYS', (.01, .02, 30)):
+            self.manager.start(task)
+            self.wait_until(lambda: task.snapshot()['task_retry_attempt'] == 3)
+            self.assertEqual(attempts, [(0, 0), (1, .01), (2, .02)])
+            self.assertEqual(task.snapshot()['task_retry_delay_s'], 30)
+            self.assertEqual(task.frames, 0)
+            self.assertFalse(task.done.is_set())
+            started = time.monotonic()
+            self.manager.stop_task(task)
+            self.assertLess(time.monotonic() - started, 2)
+        self.assertTrue(task.done.is_set())
+        self.assertFalse(task.worker.is_alive())
+        self.assertEqual((task.status, task.reason), ('finished', 'stopped'))
+        self.assertEqual(task.snapshot()['task_retry_attempt'], 0)
         self.assertFalse(task.sessions)
+        self.assertTrue(all(camera.released for camera in FakeCamera.instances))
+        self.assertEqual(len(attempts), 3)
+
+    def test_file_retries_the_failed_frame_without_skipping_or_duplicating_evidence(self):
+        task = self.manager.create(self.video_request())
+        original = self.detector.infer
+        seen = []
+
+        def fail_once(frame, **kwargs):
+            # The fixture encodes the frame number as a grey level, independent of task counters.
+            seen.append((kwargs['frame_id'], round(float(frame.mean()) / 15)))
+            if len(seen) == 5:
+                raise RuntimeError('temporary model error')
+            return original(frame, **kwargs)
+
+        with patch.object(self.detector, 'infer', fail_once), patch('runtime.manager.TASK_RETRY_DELAYS', (.01,)):
+            self.manager.start(task)
+            self.assertTrue(task.done.wait(5))
+        self.assertEqual((task.status, task.reason), ('finished', 'eof'))
+        self.assertEqual(seen, [(n, n) for n in [*range(5), *range(4, 12)]])
+        self.assertEqual((task.frames, task.violation_records, task.media_frame_index), (12, 12, 11))
+        saved = self.manager.evidence.save.call_args_list
+        self.assertEqual([round(call.args[3] / 100) for call in saved], list(range(12)))
+        self.assertEqual(task.snapshot()['task_retry_attempt'], 0)
+
+    def test_file_reopens_at_failed_index_and_encoding_retry_does_not_duplicate_evidence(self):
+        task = self.manager.create(self.video_request())
+        original_open = self.manager.open_at
+        original_encode = cv2.imencode
+        reopened = []
+        encoded = []
+
+        def interrupted_open(*args, **kwargs):
+            cap, pending = original_open(*args, **kwargs)
+            reopened.append(pending[1])
+            if len(reopened) == 1:
+                reader = Mock(wraps=cap)
+                reader.read.side_effect = (cap.read() if i < 2 else (False, None) for i in range(3))
+                return reader, pending
+            return cap, pending
+
+        def fail_encode_once(ext, frame, *args):
+            encoded.append(round(float(frame.mean()) / 15))
+            if len(encoded) == 6:
+                return False, None
+            return original_encode(ext, frame, *args)
+
+        with patch.object(self.manager, 'open_at', interrupted_open), \
+                patch('runtime.manager.cv2.imencode', fail_encode_once), \
+                patch('runtime.manager.TASK_RETRY_DELAYS', (.01,)):
+            self.manager.start(task)
+            self.assertTrue(task.done.wait(5))
+        self.assertEqual(reopened, [0, 3])
+        self.assertEqual(encoded, [*range(6), *range(5, 12)])
+        self.assertEqual((task.frames, task.violation_records, task.reason), (12, 12, 'eof'))
+        saved = self.manager.evidence.save.call_args_list
+        self.assertEqual([round(call.args[3] / 100) for call in saved], list(range(12)))
+
+    def test_observer_sees_analysis_retry_and_recovery_without_acknowledging_old_frame(self):
+        import asyncio
+        from api import routes
+
+        with patch('runtime.manager.TASK_RETRY_DELAYS', (.05,)), patch('api.routes.asyncio.wait_for', inline_wait):
+            task = self.start_camera()
+            self.wait_until(lambda: task.latest_packet is not None)
+            observer = FakeObserver()
+
+            faults = iter((True, False))
+
+            async def withhold_ack():
+                fault = next(faults, None)
+                if fault is None:
+                    raise WebSocketDisconnect(code=1001)
+                self.detector.fail = fault
+                if fault:
+                    self.wait_until(lambda: task.snapshot()['task_retry_attempt'] > 0)
+                else:
+                    self.wait_until(lambda: not task.snapshot()['task_retry_attempt'] and task.latest_packet is not None)
+                raise asyncio.TimeoutError()
+
+            observer.receive_json = withhold_ack
+            run_immediate(routes.observe_background(observer, task))
+            self.assertEqual([m['type'] for m in observer.messages], ['task', 'frame', 'task', 'task'])
+            states = [m['task'] for m in observer.messages if m['type'] == 'task']
+            self.assertEqual([bool(s['task_retry_attempt']) for s in states], [False, True, False])
+            self.assertTrue(all(s['reconnect_attempt'] == 0 and s['status'] == 'running' for s in states))
+
+    def test_invalid_rtsp_port_rejected_before_scheduling(self):
+        request = self.camera_request()
+        bad = request.model_copy(update={'stream_url': type(request.stream_url)('rtsp://user:secret@camera:99999/live')})
+        with self.assertRaisesRegex(ValueError, '端口') as error:
+            self.manager.create(bad)
+        self.assertNotIn('secret', str(error.exception))
+        self.assertEqual(self.manager.list_tasks(), [])
+
+    def test_failed_first_connection_retries_at_capped_intervals_until_a_real_frame(self):
+        task = self.manager.create(self.camera_request())
+        failed = Mock()
+        failed.read.side_effect = [None, ValueError('decode failure: secret')]
+        good = FakeCamera('test')
+        failures = [OSError('secret')] * 5 + [failed, failed]
+        delays = []
+
+        def wait(delay):
+            delays.append(delay)
+            snapshot, = self.manager.list_tasks()
+            self.assertEqual(snapshot['id'], task.id)
+            self.assertEqual(snapshot['reconnect_attempt'], len(delays))
+            self.assertNotIn('secret', json.dumps(snapshot))
+            return False
+
+        with patch('runtime.manager.NetworkCamera', side_effect=[*failures, good]), \
+                patch.object(task.stop, 'wait', wait):
+            packet = self.manager.next_frame(task)
+        self.assertEqual(delays, [1, 2, 4, 8, 16, 30, 30])
+        self.assertEqual(failed.release.call_count, 2)
+        self.assertEqual(task.snapshot()['reconnect_attempt'], 0)
+        self.assertEqual((packet['segment_index'], packet['frame_id']), (1, 0))
+
+    def test_disconnect_resets_tracking_but_retains_task_clock_and_alarms(self):
+        task = self.manager.create(self.camera_request())
+        first, second = Mock(), FakeCamera('test')
+        frame = np.zeros((32, 48, 3), np.uint8)
+        first.read.side_effect = [frame, OSError('disconnected')]
+        original = self.detector.infer
+
+        def alarm(*args, **kwargs):
+            output = original(*args, **kwargs)
+            output.alarms = [AlarmRecord(id='', kind='intrusion', event_id=1,
+                                         timestamp_ms=output.timestamp_ms, first_detected_ms=output.timestamp_ms)]
+            output.statistics.append(Metric(key='intrusion_alarm_events', name='alarm', value=1))
+            return output
+
+        with patch('runtime.manager.NetworkCamera', side_effect=[first, second]), \
+                patch('runtime.manager.CAMERA_RETRY_DELAYS', (.01,)), patch.object(self.detector, 'infer', alarm):
+            before = self.manager.next_frame(task)
+            after = self.manager.next_frame(task)
+        first.release.assert_called_once()
+        self.assertEqual(before['task_id'], after['task_id'])
+        self.assertEqual((after['segment_index'], after['segment_frames'], after['frame_id']), (2, 1, 1))
+        self.assertGreater(after['timestamp_ms'], before['timestamp_ms'])
+        self.assertEqual(after['segment_start_ms'], after['timestamp_ms'])
+        self.assertEqual(after['violation_records'], 2)
+        self.assertEqual(self.detector.closed_sessions[0][1], 'disconnected')
+        self.assertEqual(task.tracking_session['seen'], 1)
+        self.assertEqual([a['segment_index'] for a in task.alarm_records], [1, 2])
+        self.assertEqual(after['output']['statistics'][-1]['value'], 2)
+        self.manager.stop_task(task)
+        segments = (self.root/'results'/task.id/'segments.jsonl').read_text(encoding='utf-8').splitlines()
+        self.assertEqual([json.loads(line)['reason'] for line in segments], ['disconnected', 'stopped'])
+
+    def test_stop_and_shutdown_interrupt_backoff_without_a_new_decoder(self):
+        with patch('runtime.manager.NetworkCamera', side_effect=TimeoutError('secret')) as camera, \
+                patch('runtime.manager.CAMERA_RETRY_DELAYS', (30,)):
+            first = self.start_camera('a')
+            second = self.start_camera('b')
+            self.wait_until(lambda: first.reconnect_attempt and second.reconnect_attempt)
+            self.assertIs(self.start_camera('a'), first)
+            started = time.monotonic()
+            self.manager.stop_task(first)
+            self.manager.shutdown()
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual(camera.call_count, 2)
+            self.assertEqual(self.manager.list_tasks(), [])
+            for task in [first, second]:
+                self.assertTrue(task.done.is_set())
+                self.assertEqual(task.status, 'finished')
+                self.assertEqual(task.snapshot()['reconnect_attempt'], 0)
+
+    def test_observer_receives_retry_and_recovery_while_frame_ack_is_paused(self):
+        import asyncio
+        from api import routes
+        disconnect = threading.Event()
+        recover = threading.Event()
+
+        class FlakyCamera(FakeCamera):
+            def read(self, stop):
+                if self is FakeCamera.instances[0] and self.reads:
+                    disconnect.wait(2)
+                    raise ValueError('lost stream')
+                if self is not FakeCamera.instances[0]:
+                    recover.wait(2)
+                return super().read(stop)
+
+        with patch('runtime.manager.NetworkCamera', FlakyCamera), \
+                patch('runtime.manager.CAMERA_RETRY_DELAYS', (.01,)), \
+                patch('api.routes.asyncio.wait_for', inline_wait):
+            task = self.start_camera()
+            self.wait_until(lambda: task.latest_packet is not None)
+            observer = FakeObserver()
+
+            async def withhold_ack():
+                if not disconnect.is_set():
+                    disconnect.set()
+                    self.wait_until(lambda: task.reconnect_attempt > 0)
+                elif not recover.is_set():
+                    recover.set()
+                    self.wait_until(lambda: task.frames >= 2)
+                else:
+                    raise WebSocketDisconnect(code=1001)
+                raise asyncio.TimeoutError()
+
+            observer.receive_json = withhold_ack
+            run_immediate(routes.observe_background(observer, task))
+            self.assertEqual([m['type'] for m in observer.messages], ['task', 'frame', 'task', 'task'])
+            self.assertEqual([m['task']['reconnect_attempt'] for m in observer.messages
+                              if m['type'] == 'task'], [0, 1, 0])
+            self.assertEqual(task.status, 'running')
 
     def test_file_runs_at_playback_rate_without_client(self):
         task = self.manager.create(self.video_request())

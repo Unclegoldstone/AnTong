@@ -9,6 +9,10 @@ export interface ServerTask {
   background: boolean
   paused: boolean
   stop_requested?: boolean
+  reconnect_attempt?: number
+  task_retry_attempt?: number
+  task_retry_delay_s?: number
+  task_retry_error?: string | null
   status: 'running' | 'finished' | 'error'
   settings: Settings
   algorithms: Settings[]
@@ -37,10 +41,18 @@ export interface ServerTask {
 // Restore the backend's actual task, never create a replacement on page reload.
 export function restoreServerTask(task: TaskState, source: Source, snapshot: ServerTask, restoreConfiguration = false) {
   const changed = task.taskId !== snapshot.id
-  if (changed) {
+  // Recovery keeps the same task ID. Clear the interrupted frame and boxes,
+  // retaining the dated inspection snapshot, history and display settings.
+  const resetFrame = snapshot.status === 'running' && (
+    snapshot.task_retry_attempt || snapshot.reconnect_attempt || task.segmentIndex !== snapshot.segment_index
+    || (snapshot.source_type === 'camera' && task.streamConnected === false)
+  )
+  if (changed || resetFrame) {
     task.frameImage = undefined
-    task.snapshots = {}
     task.detections = []
+  }
+  if (changed) {
+    task.snapshots = {}
     task.history = []
     task.streamConnected = false
   }
@@ -56,6 +68,10 @@ export function restoreServerTask(task: TaskState, source: Source, snapshot: Ser
     source.roi = snapshot.settings.roi
   }
   task.status = snapshot.status === 'running' && snapshot.stop_requested ? 'stopping' : snapshot.status
+  task.reconnectAttempt = task.status === 'running' ? snapshot.reconnect_attempt || 0 : 0
+  task.taskRetry = task.status === 'running' && snapshot.task_retry_attempt
+    ? { attempt: snapshot.task_retry_attempt, delaySeconds: snapshot.task_retry_delay_s || 0, error: snapshot.task_retry_error || '' }
+    : undefined
   task.error = snapshot.error || undefined
   task.completionReason = snapshot.reason || undefined
   task.seekSerial = snapshot.seek_seq
@@ -70,7 +86,7 @@ export function restoreServerTask(task: TaskState, source: Source, snapshot: Ser
   task.segmentStart = snapshot.segment_start_ms / 1000
   task.cycleIndex = snapshot.cycle_index
   task.cycleFrames = snapshot.cycle_frames
-  task.hasSeek = snapshot.segment_index > 1
+  task.hasSeek = snapshot.seek_seq > 0
   task.violationRecords = snapshot.violation_records || 0
   task.recordingError = snapshot.recording_error || null
   task.alarmRecords = (snapshot.alarm_records || []).slice(-500)
@@ -80,3 +96,26 @@ export function restoreServerTask(task: TaskState, source: Source, snapshot: Ser
     current: task.output ? primaryCount(task.output.statistics, task.output.increment_id) : task.stats.current }
 }
 
+export function staleAnalysisFrame(task: TaskState, segmentIndex?: number) {
+  // A retry or segment change can arrive while the browser decodes a frame.
+  return !!task.taskRetry || !!task.reconnectAttempt || task.streamConnected === false
+    || (segmentIndex ?? 1) < (task.segmentIndex ?? 1)
+}
+
+const recoveryLabels = { results: '结果重连中', camera: '摄像头重连中', task: '任务重试中' }
+
+export function taskRecovery(task?: TaskState): keyof typeof recoveryLabels | undefined {
+  if (task?.status !== 'running') return
+  if (task.background && task.streamConnected === false) return 'results'
+  if (task.reconnectAttempt) return 'camera'
+  if (task.taskRetry) return 'task'
+}
+
+const taskLabels = { idle: '待启动', starting: '正在启动', running: '分析中', stopping: '正在停止', finished: '已停止', error: '任务异常' }
+
+export function taskStatusLabel(task?: TaskState): string {
+  if (!task) return taskLabels.idle
+  const recovery = taskRecovery(task)
+  if (recovery) return recoveryLabels[recovery]
+  return task.completionReason === 'eof' ? '已完成' : taskLabels[task.status]
+}

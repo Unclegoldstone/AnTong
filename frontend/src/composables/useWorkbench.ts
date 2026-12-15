@@ -1,5 +1,5 @@
 import { readBackendConnection, connectionStorageKey } from '../backendConnection'
-import { restoreServerTask } from '../backgroundTasks'
+import { restoreServerTask, staleAnalysisFrame } from '../backgroundTasks'
 import { runAnalysisBatch } from '../batchAnalysis'
 import type { AnalysisActionResult } from '../batchAnalysis'
 import { serializeInputs } from '../inputPersistence'
@@ -165,6 +165,7 @@ export function useWorkbench() {
   }
 
   function missingBackendTask(task: TaskState) {
+    task.taskRetry = undefined
     task.status = 'error'
     task.error = '后端中已无此任务，可能服务已重启，请重新开始分析'
     task.streamConnected = false
@@ -179,13 +180,13 @@ export function useWorkbench() {
       reconnectTimers.delete(id)
       try {
         const snapshot = await api.result(baseUrl.value, taskId)
-        if (disposed || epoch !== generation || task.taskId !== taskId) return
+        if (disposed || epoch !== generation || task.taskId !== taskId || task.status !== 'running' || sockets.has(id)) return
         const input = inputs.value.find(s => s.id === id)
         if (!input) return
         restoreServerTask(task, input, snapshot)
         if (task.status === 'running') attachStream(id, task)
       } catch (error) {
-        if (disposed || epoch !== generation || task.taskId !== taskId) return
+        if (disposed || epoch !== generation || task.taskId !== taskId || task.status !== 'running' || sockets.has(id)) return
         if (error instanceof ApiError && error.status === 404) missingBackendTask(task)
         else { task.error = '结果连接中断，正在重连；后台任务状态待确认'; reconnectStream(id, task) }
       }
@@ -206,6 +207,8 @@ export function useWorkbench() {
         if (!input) continue
         ensureTask(input)
         const task = tasks[input.id]!
+        // A list requested before Stop must not revive an already stopped task.
+        if (task.taskId === snapshot.id && task.status === 'finished') continue
         const socket = sockets.get(input.id)
         if (task.taskId !== snapshot.id || !socket || socket.readyState === WebSocket.CLOSED) {
           restoreServerTask(task, input, snapshot)
@@ -587,6 +590,8 @@ export function useWorkbench() {
     task.segmentStart = task.startPosition || 0
     task.completionReason = undefined
     task.resultMediaTime = undefined
+    task.reconnectAttempt = 0
+    task.taskRetry = undefined
     task.status = 'starting'
     try {
       if (mode.value === 'api') {
@@ -618,7 +623,9 @@ export function useWorkbench() {
     clearReconnect(sourceId)
     const socket = new WebSocket(api.streamUrl(baseUrl.value, task.taskId!))
     sockets.set(sourceId, socket)
-    const local = inputs.value.find(s => s.id === sourceId && s.deviceId)
+    const source = inputs.value.find(s => s.id === sourceId)
+    const local = source?.deviceId ? source : undefined
+    const networkCamera = source?.kind === 'camera' && task.background
     const started = performance.now()
     let nextFrame = 0
     let sending = false
@@ -649,7 +656,12 @@ export function useWorkbench() {
         const packet = JSON.parse(event.data)
         if (packet.type === 'task') {
           const input = inputs.value.find(s => s.id === sourceId)
-          if (input && packet.task?.id === task.taskId) restoreServerTask(task, input, packet.task, true)
+          // Retry notifications never start another task or request a second
+          // local-camera frame. The server is still processing the original.
+          if (input && packet.task?.id === task.taskId && task.status === 'running'
+              && (packet.task.seek_seq ?? 0) >= (task.seekSerial ?? 0)) {
+            restoreServerTask(task, input, packet.task)
+          }
           return
         }
         if (packet.type === 'viewer_error') {
@@ -678,6 +690,7 @@ export function useWorkbench() {
           if (packet.alarm_records) task.alarmRecords = packet.alarm_records
           if (packet.outputs) task.outputs = Object.fromEntries(packet.outputs.map((o: import('../types').IncrementOutput) => [o.increment_id, o]))
           task.status = packet.type === 'error' ? 'error' : 'finished'
+          task.taskRetry = undefined
           task.error = packet.error || undefined
           task.completionReason = packet.reason
           if (packet.last_output) task.output = task.outputs?.[task.draft.incrementId] || packet.last_output
@@ -706,6 +719,21 @@ export function useWorkbench() {
           image.src = imageUrl
         })
         if (sockets.get(sourceId) !== socket || data.task_id !== task.taskId || (data.seek_seq || 0) !== (task.seekSerial || 0)) return
+        const finishFrame = () => {
+          const acknowledge = () => {
+            if (sockets.get(sourceId) !== socket || (data.seek_seq || 0) !== (task.seekSerial || 0) || task.seeking) return
+            if (local) void sendCameraFrame()
+            else if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ack', frame_id: data.frame_id, seek_seq: data.seek_seq || 0 }))
+          }
+          if (task.playbackPaused) pendingAcks.set(sourceId, acknowledge)
+          else acknowledge()
+        }
+        // Background viewers must ACK discarded frames to unblock the producer.
+        // A local camera sends its next image only after a valid result.
+        if (staleAnalysisFrame(task, data.segment_index)) {
+          if (!local) finishFrame()
+          return
+        }
         task.snapshots = refreshSnapshots(task.snapshots, data, imageUrl)
         task.violationRecords = data.violation_records || 0
         task.recordingError = data.recording_error || null
@@ -735,13 +763,7 @@ export function useWorkbench() {
         task.error = undefined
         await nextTick()
         await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
-        const acknowledge = () => {
-          if (sockets.get(sourceId) !== socket || (data.seek_seq || 0) !== (task.seekSerial || 0) || task.seeking) return
-          if (local) void sendCameraFrame()
-          else if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ack', frame_id: data.frame_id, seek_seq: data.seek_seq || 0 }))
-        }
-        if (task.playbackPaused) pendingAcks.set(sourceId, acknowledge)
-        else acknowledge()
+        finishFrame()
       } catch (error) {
         task.error = error instanceof Error ? error.message : '处理帧失败'
         if (!task.background) task.status = 'error'
@@ -756,10 +778,15 @@ export function useWorkbench() {
       task.streamConnected = false
       if (task.status === 'running') {
         if (task.background) {
+          if (networkCamera) {
+            task.frameImage = undefined
+            task.detections = []
+          }
           task.error = '结果连接中断，正在重连；后台任务状态待确认'
           reconnectStream(sourceId, task)
         } else {
           task.status = 'error'
+          task.taskRetry = undefined
           task.error = task.error || '本机摄像头连接已断开，请重新启动任务'
         }
       }
@@ -833,6 +860,8 @@ export function useWorkbench() {
         if (!result.ok) throw new Error('后端未确认停止，请重试')
       }
       task.status = 'finished'
+      task.reconnectAttempt = 0
+      task.taskRetry = undefined
       sockets.get(id)?.close()
       task.playbackPaused = false
       task.seeking = false

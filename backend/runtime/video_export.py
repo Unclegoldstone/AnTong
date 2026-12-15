@@ -45,6 +45,8 @@ class AnnotationRenderer:
         return self.fonts[size]
 
     def visible(self, kind, part):
+        if kind == 'compliant_attire' and part != 'boxes':
+            return False
         local = self.settings.classes.get(kind)
         value = getattr(self.settings, part)
         if value is None:  # 兼容旧请求把置信度和ID视为标签的行为。

@@ -23,12 +23,36 @@ test('增量1主要计数只使用不规范着装人数，不把旧单项指标�
   assert.equal(primaryCount(metrics.slice(1),'increment_001_ppe'),0)
 })
 
-test('实时增量1标记选项仅有不规范人物，历史记录仍可按原类别审阅',()=>{
-  assert.deepEqual(annotationOptions(['increment_001_ppe']),[{key:'improper_attire',name:'不规范着装人员'}])
+test('增量1按人员区分着装标记，兼容旧显示配置',()=>{
+  assert.deepEqual(annotationOptions(['increment_001_ppe']),[
+    {key:'improper_attire',name:'不规范着装人员'}, {key:'compliant_attire',name:'规范着装人员'},
+  ])
+  assert.ok(!annotationOptions(['increment_002_fire_smoke']).some(item=>item.key==='compliant_attire'))
   assert.deepEqual(annotationOptions(undefined,['Person','Hardhat','Person']).map(item=>item.key),['Person','Hardhat'])
   const old=normalizeDisplaySettings({lineWidth:2,labels:true,boxes:true,classes:{Person:{labels:false,boxes:false}}})
   assert.equal(annotationVisible(old,'improper_attire','boxes'),true)
   assert.equal(annotationVisible(old,'improper_attire','labels'),true)
+  assert.equal(annotationVisible(old,'compliant_attire','boxes'),true)
+})
+
+test('绿框开关不影响违规标记，始终不显示标签、ID 或置信度',()=>{
+  const config=normalizeDisplaySettings()
+  config.classes.compliant_attire!.labels=true
+  for (const part of ['labels','ids','confidence','fills'] as const) {
+    assert.equal(annotationVisible(config,'compliant_attire',part),false)
+    assert.equal(annotationVisible(undefined,'compliant_attire',part),false)
+  }
+  config.classes.compliant_attire!.boxes=false
+  const saved=normalizeDisplaySettings(JSON.parse(JSON.stringify(config)))
+  assert.equal(annotationVisible(saved,'compliant_attire','boxes'),false)
+  assert.equal(annotationVisible(saved,'improper_attire','boxes'),true)
+  assert.equal(annotationVisible(saved,'improper_attire','labels'),true)
+  config.classes.compliant_attire!.boxes=true
+  config.boxes=false
+  assert.equal(annotationVisible(config,'compliant_attire','boxes'),false)
+  config.boxes=true
+  config.enabled=false
+  assert.equal(annotationVisible(config,'compliant_attire','boxes'),false)
 })
 
 test('后台任务恢复使用新的不规范着装计数',()=>{

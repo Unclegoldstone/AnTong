@@ -1,5 +1,5 @@
 """JPG原图和JSON证据是事实来源；SQLite仅提供检索，索引丢失可重建。"""
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 from contextlib import contextmanager
 import hashlib
 import json
@@ -13,9 +13,8 @@ from uuid import uuid4
 import cv2
 from common.time_ocr import TimestampOCR, parse_overlay_time
 
-TZ = timezone(timedelta(hours=8))
-STATUSES = {'pending', 'confirmed', 'false_positive'}
 PPE = 'increment_001_ppe'
+DANGER = 'increment_003_danger_area'
 COUNTS = ('total_people', 'compliant', 'improper_attire', 'unknown', 'no_helmet', 'no_vest', 'both_missing')
 
 
@@ -29,7 +28,7 @@ def safe_code(value):
 def triggers(output):
     if not output.sampled:
         return []
-    if output.increment_id == 'increment_003_danger_area':
+    if output.increment_id == DANGER:
         return ['intrusion'] if any(a.kind == 'intrusion' for a in output.alarms) else []
     values = {m.key: m.value for m in output.statistics}
     if output.increment_id == PPE:
@@ -38,6 +37,30 @@ def triggers(output):
             return []
         return ['improper_attire'] if values.get('improper_attire', 0) > 0 else []
     return []
+
+
+def _violation_box(increment, box):
+    if box.get('type', 'bbox') != 'bbox':
+        return False
+    kind = box.get('class_name')
+    if increment == DANGER:
+        return kind == 'intrusion_person'
+    if increment != PPE:
+        return False
+    # 旧版人员、装备分开标框。复用当时判定，不能把普通人员或装备框当作违规对象。
+    return kind == 'improper_attire' or (kind == 'Person' and box.get('level') == 'warning')
+
+
+def crop_bounds(coordinates, shape):
+    h, w = shape[:2]
+    x, y, r, b = coordinates
+    if not all(math.isfinite(v) for v in coordinates) or not x < r or not y < b:
+        raise ValueError('违规人员裁剪框无效')
+    left, top = max(0, math.floor(x*w)), max(0, math.floor(y*h))
+    right, bottom = min(w, math.ceil(r*w)), min(h, math.ceil(b*h))
+    if left >= right or top >= bottom:
+        raise ValueError('违规人员裁剪框无效')
+    return left, top, right, bottom
 
 
 class ViolationStore:
@@ -50,8 +73,8 @@ class ViolationStore:
         with self.connect() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS records (
                 id TEXT PRIMARY KEY, source_code TEXT, source_name TEXT, date TEXT, increment_id TEXT,
-                status TEXT, saved_at TEXT, categories TEXT, metadata_path TEXT UNIQUE)''')
-            db.execute('CREATE INDEX IF NOT EXISTS records_filter ON records(source_code,date,increment_id,status,saved_at)')
+                saved_at TEXT, categories TEXT, metadata_path TEXT UNIQUE)''')
+            db.execute('CREATE INDEX IF NOT EXISTS records_filter ON records(source_code,date,increment_id,saved_at)')
             db.execute('''CREATE TABLE IF NOT EXISTS inspections (
                 id TEXT PRIMARY KEY, source_code TEXT, date TEXT, task_id TEXT, saved_at TEXT,
                 completed INTEGER, summary TEXT NOT NULL)''')
@@ -79,9 +102,12 @@ class ViolationStore:
         return path
 
     def index(self, db, record, path):
-        db.execute('INSERT OR REPLACE INTO records VALUES (?,?,?,?,?,?,?,?,?)',
+        # 旧索引带可空的 status 列，按列名写入即可同时兼容两种表结构。
+        db.execute('''INSERT OR REPLACE INTO records
+            (id,source_code,source_name,date,increment_id,saved_at,categories,metadata_path)
+            VALUES (?,?,?,?,?,?,?,?)''',
             (record['id'], record['source_code'], record['source_name'], record['date'], record['increment_id'],
-             record['review']['status'], record['saved_at'], json.dumps(record['categories']), str(path.relative_to(self.root))))
+             record['saved_at'], json.dumps(record['categories']), str(path.relative_to(self.root))))
         if record.get('inspection_summary'):
             self._index_inspection(db, record['inspection_summary'])
 
@@ -95,7 +121,7 @@ class ViolationStore:
         with self.lock, self.connect() as db:
             for path in self.root.glob('*/*/*/*.json'):
                 try:
-                    record = json.loads(path.read_text(encoding='utf-8'))
+                    record = json.loads(self.contained(path).read_text(encoding='utf-8'))
                     if not isinstance(record, dict):
                         continue
                     if record.get('record_type') == 'ppe_inspection':
@@ -155,16 +181,12 @@ class ViolationStore:
             return str(dest.relative_to(self.root))
 
         people = []
-        h, w = frame.shape[:2]
+        w = frame.shape[1]
         overview = frame.copy()
         if len(output.annotations) != record['inspection_summary']['statistics']['improper_attire']:
             raise ValueError('巡检违规人数与证据框不一致')
         for index, box in enumerate(output.annotations):
-            x, y, r, b = box.coordinates
-            left, top = max(0, math.floor(x*w)), max(0, math.floor(y*h))
-            right, bottom = min(w, math.ceil(r*w)), min(h, math.ceil(b*h))
-            if left >= right or top >= bottom:
-                raise ValueError('违规人员裁剪框无效')
+            left, top, right, bottom = crop_bounds(box.coordinates, frame.shape)
             crop = frame[top:bottom, left:right]
             people.append({'image_path':write(f'_person_{index+1:02d}', crop),
                            'target_id':box.target_id, 'annotation_id':box.id,
@@ -226,10 +248,14 @@ class ViolationStore:
                     keys = COUNTS if summary else ('improper_attire',)
                     output = output.model_copy(update={
                         'statistics': [metric for metric in output.statistics if metric.key in keys],
-                        'annotations': [box for box in output.annotations if box.class_name == 'improper_attire'],
+                        'annotations': [box for box in output.annotations if box.type == 'bbox' and box.class_name == 'improper_attire'],
+                    })
+                elif output.increment_id == DANGER:
+                    output = output.model_copy(update={
+                        'annotations': [box for box in output.annotations if box.type == 'bbox' and box.class_name == 'intrusion_person'],
                     })
                 values = {m.key:m.value for m in output.statistics}
-                keys = ('person','intrusion_person') if output.increment_id == 'increment_003_danger_area' else ('improper_attire',)
+                keys = ('person','intrusion_person') if output.increment_id == DANGER else ('improper_attire',)
                 tag = '-'.join(str(values.get(key,0)) for key in keys)
                 folder = self.contained(f'{source_code}/{date}/{safe_code(output.increment_id)}')
                 folder.mkdir(parents=True, exist_ok=True)
@@ -248,8 +274,7 @@ class ViolationStore:
                     'categories':kinds, 'output':output.model_dump(mode='json'),
                     'settings':next(c.model_dump(mode='json') for c in task.request.selected_algorithms() if c.incrementId==output.increment_id),
                     'model_version':task.model_versions.get(output.increment_id),
-                    'image_path':str(path.relative_to(self.root)), 'image_format':'jpg', 'image_quality':90,
-                    'review':{'status':'pending','note':'','updated_at':None,'revision':0,'history':[]}}
+                    'image_path':str(path.relative_to(self.root)), 'image_format':'jpg', 'image_quality':90}
                 temporary = path.with_name(path.name+'.tmp')
                 created = []
                 try:
@@ -277,11 +302,20 @@ class ViolationStore:
             row = db.execute('SELECT metadata_path FROM records WHERE id=?',(record_id,)).fetchone()
             if not row: raise KeyError('记录不存在')
             path = self.contained(row['metadata_path'])
-            return json.loads(path.read_text(encoding='utf-8')), path
+            record = json.loads(path.read_text(encoding='utf-8'))
+            # 只投影历史记录的系统判定；不回写或改动原始证据。
+            record.pop('review', None)
+            output = record['output']
+            output['annotations'] = [box for box in output['annotations']
+                                     if _violation_box(record['increment_id'], box)]
+            if 'person_images' in record:
+                ids = {box['id'] for box in output['annotations']}
+                record['person_images'] = [img for img in record['person_images'] if img.get('annotation_id') in ids]
+            return record, path
 
-    def query(self, source='', date='', increment='', status='', category='', page=1, page_size=30):
+    def query(self, source='', date='', increment='', category='', page=1, page_size=30):
         clauses, params = [], []
-        for column,value in [('source_code',source),('date',date),('increment_id',increment),('status',status)]:
+        for column,value in [('source_code',source),('date',date),('increment_id',increment)]:
             if value: clauses.append(column+'=?'); params.append(value)
         if category:
             clauses.append('EXISTS (SELECT 1 FROM json_each(records.categories) WHERE value=?)'); params.append(category)
@@ -315,16 +349,3 @@ class ViolationStore:
             return {'sources':[dict(r) for r in db.execute('SELECT source_code,MAX(source_name) AS source_name FROM records GROUP BY source_code ORDER BY source_code')],
                     'dates':[r[0] for r in db.execute('SELECT DISTINCT date FROM records ORDER BY date DESC')],
                     'increments':[r[0] for r in db.execute('SELECT DISTINCT increment_id FROM records ORDER BY increment_id')]}
-
-    def review(self, record_id, status, note, revision):
-        if status not in STATUSES: raise ValueError('审阅状态无效')
-        with self.lock, self.connect() as db:
-            record,path = self.get(record_id)
-            if record['review']['revision'] != revision:
-                raise RuntimeError('记录已被其他窗口修改，请重新加载后审阅')
-            now = datetime.now(TZ).isoformat(timespec='seconds')
-            record['review']['history'].append({'from':record['review']['status'],'to':status,'note':note,'at':now})
-            record['review'].update(status=status,note=note,updated_at=now,revision=revision+1)
-            self.atomic_json(path,record)
-            self.index(db,record,path)
-            return record

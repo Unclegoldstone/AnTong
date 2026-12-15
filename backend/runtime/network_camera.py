@@ -5,14 +5,22 @@ import time
 from urllib.parse import urlsplit
 
 
+def validate_camera_url(url):
+    # Invalid ports should fail at configuration time, not occupy a retry slot.
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme in {'rtsp', 'http', 'https'} and parsed.hostname and parsed.port != 0:
+            return url
+    except ValueError:
+        pass  # Never echo a credential-bearing address in validation errors.
+    raise ValueError('网络摄像头需要有效的 RTSP 地址，请检查主机和端口')
+
+
 def camera_config(data, camera_id):
     path = data / 'cameras.json'
     for camera in json.loads(path.read_text(encoding='utf-8')) if path.exists() else []:
         if camera.get('id') == camera_id:
-            url = camera.get('stream_url', '')
-            parsed = urlsplit(url)
-            if parsed.scheme not in {'rtsp', 'http', 'https'} or not parsed.hostname:
-                raise ValueError('网络摄像头需要有效的 RTSP 地址')
+            url = validate_camera_url(camera.get('stream_url', ''))
             if camera.get('online', True) is False:
                 raise ValueError('该摄像头已被配置为离线')
             return url

@@ -47,11 +47,18 @@ test('巡检历史按输入源、执行日期、任务分页查询，独立定�
   assert.equal(api.violationOverview(base,'rec'),base+'api/v1/violations/rec/overview')
   assert.equal(api.violationPerson(base,'rec',0),base+'api/v1/violations/rec/people/0')
 })
-test('审阅提交版本号和原始备注，筛选参数正确编码',async t=>{
-  let target='',body:Record<string,unknown>={}
-  t.mock.method(globalThis,'fetch',async (url:unknown,options:RequestInit)=>{target=String(url);if(options.body)body=JSON.parse(options.body as string);return new Response(JSON.stringify({items:[],total:0}))})
-  await api.reviewViolation('http://127.0.0.1:8000','a'.repeat(32),'false_positive','反光 & 遮挡',2)
-  assert.equal(body.revision,2);assert.equal(body.note,'反光 & 遮挡');assert.equal(body.status,'false_positive')
-  await api.violations('http://127.0.0.1:8000',{source:'camera_001',date:'2026-10-20',increment:'increment_001_ppe',status:'pending',category:'no_safety_vest',page:2})
-  const url=new URL(target);assert.equal(url.searchParams.get('category'),'no_safety_vest');assert.equal(url.searchParams.get('page'),'2')
+test('按输入源和违规类别读取系统记录，截图按记录 ID 与对象序号定位', async t => {
+  let target = ''
+  t.mock.method(globalThis, 'fetch', async (url: unknown) => {
+    target = String(url)
+    return new Response(JSON.stringify({ items: [], total: 0 }))
+  })
+  const base = 'http://127.0.0.1:8000'
+  await api.violations(base, { source: '入口 & 1', date: '2026-10-20', increment: 'increment_001_ppe', category: 'improper_attire', page: 2 })
+  const url = new URL(target)
+  assert.deepEqual(Object.fromEntries(url.searchParams), {
+    source: '入口 & 1', date: '2026-10-20', increment: 'increment_001_ppe', category: 'improper_attire', page: '2',
+  })
+  assert.equal(api.violationImage(base, 'frame-A'), base + '/api/v1/violations/frame-A/image')
+  assert.equal(api.violationPerson(base, 'frame-A', 1), base + '/api/v1/violations/frame-A/people/1')
 })

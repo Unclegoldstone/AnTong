@@ -82,8 +82,13 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(model._model.last_kwargs['conf'], .4)
                 self.assertEqual(stats, dict(total_people=1, compliant=1-unknown-max(h,v),
                     improper_attire=max(h,v), unknown=unknown, no_helmet=h, no_vest=v, both_missing=h*v))
-                self.assertEqual(len(out.annotations), max(h,v))
-                if out.annotations:
+                self.assertEqual(len(out.annotations), 1-unknown)
+                if stats['compliant']:
+                    a = out.annotations[0]
+                    self.assertEqual((a.class_name, a.level, a.color), ('compliant_attire','normal','#16a34a'))
+                    self.assertEqual((a.label, a.target_id), ('', None))
+                    self.assertEqual(a.attributes, {'helmet':True, 'vest':True})
+                elif stats['improper_attire']:
                     a = out.annotations[0]
                     self.assertEqual((a.class_name, a.level, a.target_id), ('improper_attire','warning','1'))
                     self.assertEqual(a.attributes['helmet'] is False, bool(h))
@@ -113,6 +118,22 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(model._person_model.inputs[0].shape,(240,200,3))
         self.assertTrue(all(np.all(image==10) for image in model._person_model.inputs+model._model.inputs))
         np.testing.assert_allclose(out.annotations[0].coordinates,(.3,.25,.5,.65))
+
+    def test_mixed_attire_maps_only_confirmed_people_to_full_frame(self):
+        from unittest.mock import patch
+        from increments.increment_001_ppe.inspection import Observation
+        model = detector()
+        observations = [
+            Observation((20,20,100,180), True, True, .95, .92),
+            Observation((112,20,162,180), False, True, .9, .96),
+            Observation((170,20,190,180), None, True, 0., .92),
+        ]
+        with patch.object(model, '_observe', return_value=observations):
+            out, stats = self.inspect(model, [], frame=np.zeros((400,400,3),np.uint8), roi=(.25,.2,.75,.8))
+        self.assertEqual((stats['compliant'],stats['improper_attire'],stats['unknown']), (1,1,1))
+        self.assertEqual([a.class_name for a in out.annotations], ['compliant_attire','improper_attire'])
+        np.testing.assert_allclose(out.annotations[0].coordinates, (.3,.25,.5,.65))
+        np.testing.assert_allclose(out.annotations[1].coordinates, (.53,.25,.655,.65))
 
     def test_vest_review_can_veto_but_never_create_violation(self):
         for margin, rows, count in ((-.1,[NO_VEST],0),(-1,[],0),(.9,[NO_VEST],0),(-1,[NO_VEST],1)):

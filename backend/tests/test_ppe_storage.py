@@ -60,10 +60,14 @@ class PPEStorageTests(unittest.TestCase):
         self.assertIsNone(skipped['statistics'])
         self.assertIsNone(skipped['violation_id'])
 
-    def test_evidence_matches_people_survives_review_rebuild_and_preserves_original(self):
+    def test_evidence_matches_people_survives_rebuild_and_preserves_original(self):
         self.store_sample(inspection())
         sample = inspection(60000, violations=True)
+        sample.annotations.insert(0, Annotation(id='green', class_name='compliant_attire',
+            label='', level='normal', confidence=.9, coordinates=(.1,.2,.4,.8)))
         rid, = self.store_sample(sample)
+        self.assertEqual(len(sample.annotations), 3)
+        self.assertEqual([box['id'] for box in self.store.get(rid)[0]['output']['annotations']], ['a0','a1'])
         self.assertEqual(self.store_sample(sample), [])
         self.reader.read.assert_called_once()
         self.assertEqual(len(list(self.store.root.rglob('*.jpg'))), 4)
@@ -76,11 +80,11 @@ class PPEStorageTests(unittest.TestCase):
         self.assertEqual([x['target_id'] for x in record['person_images']], ['p0', 'p1'])
         self.assertEqual([x['vest'] for x in record['person_images']], [False, None])
         self.assertEqual([x['helmet'] for x in record['person_images']], [False, False])
-        self.store.review(rid, 'confirmed', '已核实', 0)
+        self.assertNotIn('review', record)
         before = self.store.inspections()
         self.store.db.unlink()
         fresh = ViolationStore(self.store.root, self.reader)
-        self.assertEqual(fresh.query(status='confirmed')['total'], 1)
+        self.assertEqual(fresh.query()['total'], 1)
         self.assertEqual(fresh.inspections(), before)
         self.assertEqual(fresh.inspections()['totals'], dict(completed=2, incomplete=0, violating_inspections=1,
             total_people=6, compliant=2, improper_attire=2, unknown=2, no_helmet=2, no_vest=1, both_missing=1))
@@ -111,7 +115,14 @@ class PPEStorageTests(unittest.TestCase):
                     self.assertGreater(img[:, :, 2].max(), 155)
                 else:
                     self.assertTrue((img == 80).all())
-            for key, index in ((rid, -1), (rid, 2), (old, 0), (old, None)):
+            fallback = violations.person_image(old, 0)
+            crop = cv2.imdecode(np.frombuffer(fallback.body, np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(crop.shape, (16, 24, 3))
+            self.store.contained(self.store.get(rid)[0]['person_images'][0]['image_path']).unlink()
+            fallback = violations.person_image(rid, 0)
+            crop = cv2.imdecode(np.frombuffer(fallback.body, np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(crop.shape, (60, 30, 3))
+            for key, index in ((rid, -1), (rid, 2), (old, 1), (old, None)):
                 with self.assertRaises(HTTPException) as exc:
                     if index is None:
                         violations.overview(key)

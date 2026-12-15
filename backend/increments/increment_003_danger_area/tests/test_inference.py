@@ -60,7 +60,7 @@ class DangerTests(unittest.TestCase):
         self.assertEqual(out.annotations[0].points,config.dangerArea.regions[0].points)
         self.assertEqual(self.model.predict.call_args.args[0].shape,(100,100,3))
 
-    def test_jpg_json_review_only_on_new_alarm(self):
+    def test_jpg_json_only_on_new_alarm(self):
         self.infer(0,0);out=self.infer(1,500)
         request=TaskRequest(source_id='local-test',source_type='camera',settings=self.config,record_violations=True,source_code='source_003')
         task=SimpleNamespace(request=request,id='task',metadata={},cycle_index=1,segment_index=1,model_versions={INCREMENT_ID:'1.0.0'})
@@ -71,10 +71,11 @@ class DangerTests(unittest.TestCase):
             record,_=store.get(ids[0])
             self.assertEqual(record['tag'],'1-1')
             self.assertEqual(record['categories'],['intrusion'])
-            self.assertEqual(record['output']['annotations'][0]['type'],'polygon')
+            self.assertEqual([box['class_name'] for box in record['output']['annotations']], ['intrusion_person'])
+            self.assertEqual(out.annotations[0].type, 'polygon')
             self.assertTrue(store.contained(record['image_path']).read_bytes().startswith(b'\xff\xd8'))
             self.assertEqual(store.save(task,self.frame,[self.infer(2,600)],600,'2026-11-05T10:00:01+08:00'),[])
-            self.assertEqual(store.review(ids[0],'confirmed','核实入侵',0)['review']['status'],'confirmed')
+            self.assertNotIn('review', record)
             rendered=AnnotationRenderer(VideoDisplaySettings()).render(self.frame,[out])
             self.assertGreater(np.count_nonzero(rendered),0)
 

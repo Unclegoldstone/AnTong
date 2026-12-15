@@ -163,13 +163,24 @@ async def observe_background(websocket, task):
     sent_inspection = None
     in_flight = False
     try:
-        await websocket.send_json({'type': 'task', 'task': task.snapshot()})
+        initial = task.snapshot()
+        sent_attempts = (initial['reconnect_attempt'], initial['task_retry_attempt'])
+        await websocket.send_json({'type': 'task', 'task': initial})
         while True:
             with task.lock:
                 serial = task.packet_serial
                 packet = task.latest_packet
                 status = task.status
                 inspection = task.latest_inspection
+                # Even a paused viewer must see connection loss and recovery.
+                attempts = (task.reconnect_attempt, task.task_retry_attempt)
+                # A recovered last video frame may already have reached EOF.
+                retry_changed = attempts != sent_attempts and (status == 'running' or packet is not None)
+                if retry_changed:
+                    sent_attempts = attempts
+                    snapshot = task.snapshot()
+            if retry_changed:
+                await websocket.send_json({'type': 'task', 'task': snapshot})
             if not in_flight and packet is not None and serial != sent_serial:
                 if inspection and sent_inspection != inspection['output']['frame_id']:
                     # 重连或慢客户端仅补发一次对应的画面，保持当前播放帧不变。
@@ -222,6 +233,29 @@ async def observe_background(websocket, task):
             await websocket.close()
         except Exception:
             pass
+
+
+async def process_local_frame(websocket, task, message):
+    """Retry valid browser frames only while the owning browser stays connected."""
+    while not task.stop.is_set():
+        retrying = bool(task.task_retry_attempt)
+        packet = await asyncio.to_thread(manager.camera_frame, task, message)
+        if task.stop.is_set():
+            break
+        if retrying or task.task_retry_attempt:
+            await websocket.send_json({'type': 'task', 'task': task.snapshot()})
+        if packet is not None or not task.task_retry_attempt:
+            return packet
+        # There is only one browser frame in flight. Listen for stop/disconnect
+        # during backoff, rather than keeping a detached browser task running.
+        try:
+            control = await asyncio.wait_for(websocket.receive_json(), timeout=task.task_retry_delay_s)
+        except asyncio.TimeoutError:
+            continue
+        if control.get('type') != 'stop':
+            raise ValueError('请等待当前摄像头帧处理完成')
+        task.stop.set()
+    return None
 
 
 @router.websocket("/api/v1/tasks/{task_id}/stream")
@@ -279,7 +313,7 @@ async def stream(websocket: WebSocket, task_id: str):
                 if message.get("type") == "stop" or task.stop.is_set():
                     reason = "stopped"
                     break
-                packet = await asyncio.to_thread(manager.camera_frame, task, message)
+                packet = await process_local_frame(websocket, task, message)
             else:
                 packet = await asyncio.to_thread(manager.next_frame, task)
             if packet is None:

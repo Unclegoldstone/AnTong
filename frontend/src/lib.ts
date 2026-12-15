@@ -112,13 +112,14 @@ export function statsCsv(source: Source, increment: string, stats: Stats, mode: 
 
 export const annotationClasses = [
   { key: 'improper_attire', name: '不规范着装人员' },
+  { key: 'compliant_attire', name: '规范着装人员' },
   { key: 'Person', name: '人员', legacy: true }, { key: 'Hardhat', name: '已戴安全帽', legacy: true },
   { key: 'NO-Hardhat', name: '未戴安全帽', legacy: true },
   { key: 'Safety Vest', name: '已穿安全服', legacy: true }, { key: 'NO-Safety Vest', name: '未穿安全服', legacy: true },
   { key: 'danger_zone', name: '危险区域' }, { key: 'danger_person', name: '区域检测人员' }, { key: 'intrusion_person', name: '入侵人员' },
   { key: 'fire', name: '明火' }, { key: 'smoke', name: '烟雾' },
 ]
-// Live PPE settings expose only the new person-level violation class.
+// 巡检按人员显示，旧版装备分类仅供历史数据使用。
 // Explicit classNames still support immutable historical evidence.
 export function annotationOptions(incrementIds?: string[], classNames?: string[]): {key:string;name:string}[] {
   if (classNames) return [...new Set(classNames)].map(key => ({key,name:annotationClasses.find(c => c.key === key)?.name || key}))
@@ -128,9 +129,9 @@ export function annotationOptions(incrementIds?: string[], classNames?: string[]
     return !incrementIds || incrementIds.includes(id)
   })
 }
-// 补齐旧配置，复制嵌套类别，避免审阅设置影响正在播放的输入源。
+// 补齐旧配置，复制嵌套类别，避免不同输入源互相影响。
 export function normalizeDisplaySettings(value?: DisplaySettings): DisplaySettings & {enabled:boolean;confidence:boolean;ids:boolean;fills:boolean;roi:boolean;frameInfo:boolean} {
-  const classes: DisplaySettings['classes'] = Object.fromEntries(annotationClasses.map(c=>[c.key,{enabled:true,labels:true,boxes:true}]))
+  const classes: DisplaySettings['classes'] = Object.fromEntries(annotationClasses.map(c=>[c.key,{enabled:true,labels:c.key !== 'compliant_attire',boxes:true}]))
   for(const [key,setting] of Object.entries(value?.classes || {})) classes[key]={enabled:true,...setting}
   return {enabled:true,confidence:true,ids:true,fills:true,roi:true,frameInfo:true,lineWidth:1.5,labels:true,boxes:true,...value,classes}
 }
@@ -141,6 +142,7 @@ export function annotationText(label: string, targetId?: string | null): string 
   return text.replace(/\s*·\s*置信度\s*$/, '').replace(/\s{2,}/g,' ').trim()
 }
 export function annotationVisible(display: DisplaySettings | undefined, className: string | undefined, part: 'labels' | 'boxes' | 'ids' | 'confidence' | 'fills') {
+  if (className === 'compliant_attire' && part !== 'boxes') return false
   if(display?.enabled === false) return false
   const local = className ? display?.classes[className] : undefined
   if(local?.enabled === false || display?.[part] === false) return false

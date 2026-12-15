@@ -62,7 +62,7 @@ class ViolationTests(unittest.TestCase):
             self.assertEqual([(m['key'],m['value']) for m in record['output']['statistics']],[('improper_attire',1)])
             self.assertEqual([a['class_name'] for a in record['output']['annotations']],['improper_attire'])
             self.assertEqual(record['timestamp']['source'],'ocr')
-            self.assertEqual(record['review']['status'],'pending')
+            self.assertNotIn('review',json.loads(path.read_text(encoding='utf-8')))
 
     def test_no_records_for_compliant_cached_or_fire_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -124,12 +124,26 @@ class ViolationTests(unittest.TestCase):
                 statistics=[Metric(key='person',name='当前人数',value=2),Metric(key='intrusion_person',name='入侵人数',value=1)],
                 annotations=[Annotation(id='intruder',coordinates=(.1,.2,.3,.4),label='入侵',class_name='intrusion_person',confidence=.9,level='warning')],
                 alarms=[AlarmRecord(id='alarm',kind='intrusion',event_id=1,timestamp_ms=0,first_detected_ms=0)])
+            intrusion.annotations.extend([
+                Annotation(id='normal', coordinates=(.4,.3,.6,.9), label='人员', class_name='danger_person', confidence=.8, level='normal'),
+                Annotation(id='zone', type='polygon', coordinates=(0,0,1,1), label='区域', class_name='danger_zone', confidence=1, level='warning')])
             rid=store.save(source,frame,[intrusion],0,SAVED)[0]
             record,path=store.get(rid)
             self.assertEqual(record['categories'],['intrusion'])
             self.assertEqual(record['tag'],'2-1')
             self.assertEqual(path.name,'08-48-21_[2-1].json')
-            self.assertEqual(record['output'],intrusion.model_dump(mode='json'))
+            self.assertEqual([box['id'] for box in record['output']['annotations']], ['intruder'])
+            self.assertEqual(len(intrusion.annotations),3)
+            with patch('api.violations.manager',SimpleNamespace(evidence=store)),TestClient(app) as client:
+                response=client.get(f'/api/v1/violations/{rid}/people/0')
+                self.assertEqual(response.headers['content-type'],'image/jpeg')
+                crop=cv2.imdecode(np.frombuffer(response.content,np.uint8),cv2.IMREAD_COLOR)
+                self.assertEqual(crop.shape,(16,24,3))
+                self.assertEqual(client.get(f'/api/v1/violations/{rid}/people/1').status_code,404)
+                record['image_path']='../outside.jpg'
+                store.atomic_json(path,record)
+                for route in ['image','people/0']:
+                    self.assertEqual(client.get(f'/api/v1/violations/{rid}/{route}').status_code,404)
 
     def test_ocr_failure_does_not_invent_recording_date_for_video(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,20 +156,30 @@ class ViolationTests(unittest.TestCase):
             record,path=store.get(rid)
             self.assertEqual(record['date'],'2026-10-22');self.assertEqual(record['timestamp']['source'],'system_fallback')
 
-    def test_review_persistence_revision_history_and_rebuild(self):
+    def test_legacy_review_is_ignored_without_changing_json_or_old_index_schema(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store=ViolationStore(tmp,ocr());rid=store.save(task(),np.zeros((80,120,3),np.uint8),[output()],0,SAVED)[0]
-            record,path=store.get(rid);before=store.contained(record['image_path']).read_bytes()
-            changed=store.review(rid,'false_positive','反光造成误判',0)
-            self.assertEqual(changed['review']['revision'],1)
-            with self.assertRaises(RuntimeError):store.review(rid,'confirmed','过期窗口',0)
-            with self.assertRaises(ValueError):store.review(rid,'invalid','',1)
-            fresh=ViolationStore(tmp,ocr());self.assertEqual(fresh.get(rid)[0]['review']['status'],'false_positive')
-            self.assertEqual(store.contained(record['image_path']).read_bytes(),before)
-            with store.connect() as db:db.execute('DELETE FROM records')
-            fresh.rebuild_index();self.assertEqual(fresh.query(status='false_positive')['total'],1)
-            self.assertEqual(fresh.query(status='pending')['total'],0)
-            self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['review']['history'][0]['note'],'反光造成误判')
+            store=ViolationStore(tmp,ocr())
+            frame=np.zeros((80,120,3),np.uint8)
+            rid,=store.save(task(),frame,[output()],0,SAVED)
+            record,path=store.get(rid)
+            record['review']={'status':'false_positive','revision':1,'note':'人工备注'}
+            record['output']['annotations'].append(dict(record['output']['annotations'][0], id='normal', class_name='Person', level='normal'))
+            store.atomic_json(path,record)
+            before=path.read_bytes()
+            with store.connect() as db:
+                db.execute('ALTER TABLE records ADD COLUMN status TEXT')
+                db.execute('DELETE FROM records')
+            fresh=ViolationStore(tmp,ocr())
+            self.assertEqual(fresh.query()['total'],1)
+            self.assertNotIn('review', fresh.query()['items'][0])
+            self.assertEqual([b['id'] for b in fresh.get(rid)[0]['output']['annotations']], ['a'])
+            fresh.save(task(),frame,[output()],1000,SAVED)
+            with patch('api.violations.manager',SimpleNamespace(evidence=fresh)),TestClient(app) as client:
+                self.assertEqual(client.get('/api/v1/violations',params={'status':'confirmed'}).json()['total'],2)
+                self.assertNotIn('review',client.get(f'/api/v1/violations/{rid}/metadata').json())
+                self.assertNotIn('review',client.get(f'/api/v1/violations/{rid}').json())
+                self.assertEqual(client.get(f'/api/v1/violations/{rid}/people/1').status_code,404)
+            self.assertEqual(path.read_bytes(),before)
 
     def test_query_filters_path_safety_and_failed_json_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,7 +196,7 @@ class ViolationTests(unittest.TestCase):
             self.assertEqual(len(list(Path(tmp).rglob('*.jpg'))),1)
             self.assertEqual(store.contained(record['image_path']).read_bytes(),png)
 
-    def test_review_api_images_metadata_filters_and_conflicts(self):
+    def test_records_api_images_and_metadata_are_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             store=ViolationStore(tmp,ocr());rid=store.save(task(),np.zeros((80,120,3),np.uint8),[output()],0,SAVED)[0]
             with patch('api.violations.manager',SimpleNamespace(evidence=store)),TestClient(app) as client:
@@ -181,8 +205,8 @@ class ViolationTests(unittest.TestCase):
                 self.assertEqual(client.get(f'/api/v1/violations/{rid}/image').headers['content-type'],'image/jpeg')
                 self.assertEqual(client.get(f'/api/v1/violations/{rid}/metadata').json()['id'],rid)
                 response=client.post(f'/api/v1/violations/{rid}/review',json={'status':'confirmed','note':'已核实','revision':0})
-                self.assertEqual(response.status_code,200)
-                self.assertEqual(client.post(f'/api/v1/violations/{rid}/review',json={'status':'confirmed','revision':0}).status_code,409)
+                self.assertEqual(response.status_code,404)
+                self.assertNotIn('review',client.get(f'/api/v1/violations/{rid}').json())
                 self.assertEqual(client.get('/api/v1/violations',params={'page_size':101}).status_code,422)
                 self.assertEqual(client.get('/api/v1/violations/'+'f'*32).status_code,404)
 

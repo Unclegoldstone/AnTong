@@ -97,10 +97,31 @@
 .snapshot-image .detection-label b{font-size:7px;margin-left:4px}
 .snapshot-image .detection-id{font-size:7px;padding:1px 2px}
 
-/* 证据审阅独立于正在运行的工作台，审阅结论只修改JSON。 */
-.violation-review-modal{width:min(1560px,96vw);max-width:96vw;height:92vh;max-height:92vh;padding:22px;overflow:auto}.violation-review-modal[open]{display:flex;flex-direction:column;gap:12px}.review-intro{font-size:12px;color:#9a8994;line-height:1.7}.review-filters{display:flex;align-items:end;gap:10px;flex-wrap:wrap}.review-filters label,.review-form label{display:flex;flex-direction:column;gap:7px;font-size:11px;color:#837381}.review-filters select,.review-form select,.review-form textarea{border:1px solid var(--border);border-radius:5px;padding:8px;background:#fff;font-size:12px;color:#66515d}.review-filters select{max-width:210px;min-width:115px}.review-filters button{height:34px;font-size:11px}.review-workspace{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(320px,1fr);gap:18px;flex:1;min-height:0}.review-browser,.review-detail{min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}.review-list-meta{display:flex;justify-content:space-between;color:#9a8995;font-size:11px;margin:5px 0 12px}.review-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.review-record{border:1px solid #e9e1e6;border-radius:7px;background:#fff;padding:0;text-align:left;overflow:hidden}.review-record.selected{border-color:var(--wine);box-shadow:0 0 0 1px var(--wine)}.review-record>img{display:block;width:100%;aspect-ratio:16/9;object-fit:contain;background:#211b22}.review-record>div{padding:10px;display:flex;flex-direction:column;gap:7px;font-size:11px;color:#93818f}.review-record b{font-weight:500;color:#704c5d;overflow-wrap:anywhere}.review-record time{font-size:10px}.review-record-foot{display:flex;align-items:center;justify-content:space-between;gap:6px}.review-record-foot i{font-style:normal;font-size:10px;padding:3px 6px;background:#f5f0f3;border-radius:4px;color:#9c8494}.review-record-foot i.confirmed{background:#fae9ee;color:var(--wine)}.review-record-foot i.false_positive{background:#edf6f0;color:#398463}.review-pagination{display:flex;justify-content:center;align-items:center;gap:12px;font-size:11px;color:#9a8995;padding:18px 0}.review-empty{padding:45px 18px;text-align:center;color:#ab99a6;font-size:12px;line-height:1.8}.review-detail{border:1px solid var(--border);border-radius:7px;padding:13px;background:#fff}.review-detail-heading{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px}.review-detail-heading h3{font-size:13px;color:var(--wine)}.review-detail-heading label{font-size:11px;color:#9a8995}.review-detail-meta{display:flex;flex-direction:column;gap:5px;font-size:11px;color:#a08e9b;line-height:1.7;padding:12px 0}.review-detail-meta time{color:#77566a}.review-detail-meta .unreliable{color:#b07737}.review-detail>.snapshot-metrics{padding:10px 0}.review-ocr{font-size:11px;line-height:1.8;color:#9c8997;margin:12px 0;overflow-wrap:anywhere}.review-ocr summary{cursor:pointer;color:#8c697e}.review-downloads{display:flex;gap:15px;font-size:11px;color:var(--wine);padding:10px 0}.review-form{display:flex;flex-direction:column;gap:12px;border-top:1px solid var(--border);padding-top:15px}.review-form textarea{resize:vertical;width:100%}.review-form .primary-button{font-size:12px;height:35px}.review-error,.review-success{font-size:12px;padding:9px 12px;border-radius:5px;line-height:1.7}.review-error{background:#fff0f2;color:#aa2944}.review-success{background:#f0f8f2;color:#3b7c55}.run-controls .recording-status{font-size:10px;color:#8d6478;line-height:1.6}
-@media(max-width:900px){.review-workspace{display:flex;flex-direction:column;overflow:auto}.review-browser,.review-detail{overflow:visible;flex-shrink:0}.violation-review-modal{padding:14px}.review-filters select{min-width:100px;max-width:160px}}
-.review-filters .secondary-button,.review-pagination .secondary-button{display:inline-flex;align-items:center;justify-content:center;gap:5px}
+/* 巡检统计与违规图片各自独立打开。 */
+.inspection-history-modal { width:min(1440px,96vw); max-width:96vw; max-height:92vh; overflow:auto }
+.inspection-history-modal[open] { display:flex; flex-direction:column }
+.inspection-intro { font-size:12px; color:#9a8994; line-height:1.7 }
+.inspection-filters { display:flex; align-items:end; gap:10px; flex-wrap:wrap }
+.inspection-filters label { gap:7px; font-size:11px; color:#837381 }
+.inspection-filters button { height:34px; font-size:11px }
+.inspection-pagination { display:flex; align-items:center; justify-content:center; gap:12px; font-size:11px; padding:10px 0 }
+.inspection-empty { padding:45px 18px; text-align:center }
+.inspection-history-modal .inspection-error { background:#fff0f2; color:#aa2944; padding:9px 12px; border-radius:5px }
+.inspection-filters .secondary-button,.inspection-pagination .secondary-button { display:inline-flex; align-items:center; justify-content:center; gap:5px }
+.run-controls .recording-status { font-size:10px; color:#8d6478; line-height:1.6 }
+.live-dot.reconnecting { background:#d78a21 }
+.recovery-message h3 { max-width:90%; text-align:center; overflow-wrap:anywhere }
+.video-placeholder.recovery-message p { color:#afc3b9; font-size:12px }
+.analysis-badge.reconnecting { color:#975b12; background:#fff5e4 }
+.app-header .connection-button { white-space:nowrap }
+@media(max-width:610px) {
+  .app-header .brand-en, .history-button span { display:none }
+  .app-header .connection-button { padding:7px; gap:4px }
+}
+@media(max-width:460px) {
+  .app-header { gap:6px; padding:0 8px }
+  .app-header .brand-name, .app-header .header-divider { display:none }
+}
 .source-config-modal{max-height:88vh;overflow-y:auto;overscroll-behavior:contain}
 .speaker-settings{border:1px solid var(--border);border-radius:7px;margin:20px 0 5px;padding:14px;min-width:0}
 .speaker-settings legend{font-size:13px;font-weight:600;color:var(--wine);padding:0 7px}
@@ -119,19 +140,17 @@
 .zone-edit-toolbar input { min-width:0; flex:1; }
 .zone-edit-toolbar button { border:1px solid #ddd; background:white; padding:5px 8px; border-radius:5px; cursor:pointer; }
 
-.annotation-settings input[type="checkbox"], .review-detail-heading input[type="checkbox"] { width:14px; height:14px; min-height:0; padding:0; margin:0; accent-color:var(--primary,#8b1832); flex:0 0 auto; }
+.annotation-settings input[type="checkbox"] { width:14px; height:14px; min-height:0; padding:0; margin:0; accent-color:var(--primary,#8b1832); flex:0 0 auto; }
 .annotation-settings label { display:flex; align-items:center; gap:6px; font-size:12px; }
 .annotation-settings .annotation-master { font-weight:600; margin:8px 0 12px; }
 .annotation-settings .overlay-switches { display:grid; grid-template-columns:1fr; gap:9px; }
 .annotation-settings .annotation-line-width { display:flex; flex-wrap:wrap; margin:14px 0; }
 .annotation-line-width output { margin-left:auto; color:#8b1832; font-variant-numeric:tabular-nums; }
 .annotation-line-width input[type="range"] { width:100%; margin-top:5px; }
-.annotation-class-options summary, .review-annotation-settings summary { cursor:pointer; font-size:12px; padding:8px 0; }
+.annotation-class-options summary { cursor:pointer; font-size:12px; padding:8px 0; }
 .annotation-settings .overlay-table { width:100%; table-layout:auto; }
 .annotation-settings .overlay-table td:first-child { font-size:11px; }
 .annotation-settings .overlay-table th:not(:first-child), .annotation-settings .overlay-table td:not(:first-child) { width:32px; padding-left:2px; padding-right:2px; }
-.review-annotation-settings { margin:6px 0 12px; border:1px solid #eee; padding:6px 10px; border-radius:6px; }
-.review-annotation-settings .overlay-switches { grid-template-columns:repeat(2,minmax(0,1fr)); }
 
 .increment-service-list>p { font-size:12px; color:#85858e; margin:0 0 10px; }
 .increment-service-row { display:flex; align-items:center; gap:8px; padding:11px 0; border-bottom:1px solid #f0edf0; }

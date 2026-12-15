@@ -46,6 +46,54 @@ class CameraTests(unittest.TestCase):
                 self.assertEqual(manager.get(task_id).frames, 3)
                 self.assertIsNone(manager.get(task_id).tracking_session)
 
+    def test_local_camera_recovers_one_failed_frame_without_duplicate_upload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = TaskManager(tmp, ppe_registry())
+            task = manager.create(TaskRequest(source_id='local-test', source_type='camera',
+                                               settings={'incrementId': 'increment_001_ppe'}))
+            model = manager.model()
+            original = model.infer
+            calls = []
+
+            def fail_once(*args, **kwargs):
+                calls.append(kwargs['frame_id'])
+                if len(calls) == 1:
+                    raise RuntimeError('temporary detector failure')
+                return original(*args, **kwargs)
+
+            with patch('api.routes.manager', manager), TestClient(app) as client, \
+                    patch('runtime.manager.TASK_RETRY_DELAYS', (.03,)), patch.object(model, 'infer', fail_once):
+                with client.websocket_connect(f'/api/v1/tasks/{task.id}/stream') as ws:
+                    ws.send_json({'type': 'camera_frame', 'frame_id': 0, 'timestamp_ms': 0, 'image_base64': image()})
+                    self.assertEqual(ws.receive_json()['task']['task_retry_attempt'], 1)
+                    self.assertEqual(ws.receive_json()['task']['task_retry_attempt'], 0)
+                    self.assertEqual(ws.receive_json()['frame_id'], 0)
+                    ws.send_json({'type': 'camera_frame', 'frame_id': 1, 'timestamp_ms': 200, 'image_base64': image()})
+                    self.assertEqual(ws.receive_json()['frame_id'], 1)
+                    ws.send_json({'type': 'stop'})
+                    self.assertEqual(ws.receive_json()['reason'], 'stopped')
+            self.assertEqual(calls, [0, 0, 1])
+            self.assertEqual(task.frames, 2)
+
+    def test_local_camera_accepts_stop_during_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = TaskManager(tmp, ppe_registry())
+            task = manager.create(TaskRequest(source_id='local-test', source_type='camera',
+                                               settings={'incrementId': 'increment_001_ppe'}))
+            with patch('api.routes.manager', manager), TestClient(app) as client, \
+                    patch('runtime.manager.TASK_RETRY_DELAYS', (30,)), \
+                    patch.object(manager.model(), 'infer', side_effect=MemoryError()) as infer:
+                with client.websocket_connect(f'/api/v1/tasks/{task.id}/stream') as ws:
+                    ws.send_json({'type': 'camera_frame', 'frame_id': 0, 'timestamp_ms': 0, 'image_base64': image()})
+                    notification = ws.receive_json()['task']
+                    self.assertEqual(notification['task_retry_attempt'], 1)
+                    self.assertIn('内存', notification['task_retry_error'])
+                    ws.send_json({'type': 'stop'})
+                    result = ws.receive_json()
+                    self.assertEqual(result['reason'], 'stopped')
+                    self.assertEqual(result['task_retry_attempt'], 0)
+                infer.assert_called_once()
+
     def test_camera_bad_frames_and_source(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
             manager = TaskManager(tmp, ppe_registry())
