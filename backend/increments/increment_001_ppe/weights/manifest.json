@@ -25,8 +25,27 @@
       "sha256": "4d07bbd92ca30d5c12dd67ccf52b2f54f533c9ccfef534284124682ef9f56129"
     },
     {
+      "file": "antong_person_1215.pt",
+      "model": "YOLO11s AnTong person",
+      "role": "person",
+      "classes": ["person"],
+      "base_weights": "yolo11s.pt",
+      "source_path": "outputs/training/person_20261215_v1/antong_person_1215.pt",
+      "training": {
+        "dataset": "person_20261215_v1",
+        "annotation_status": "AI visual review, not human verified",
+        "train_images": 55,
+        "val_images": 15,
+        "test_images": 19,
+        "best_epoch": 17
+      },
+      "bytes": 19189082,
+      "sha256": "f458320307b8b2ad1ca8a8f42dca83b42aa9df3d76b5803e98a5091e727efe10"
+    },
+    {
       "file": "yolo11s.pt",
       "model": "YOLO11s COCO person",
+      "role": "rollback",
       "source_path": "yolo11s.pt",
       "bytes": 19313732,
       "sha256": "85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5"
@@ -46,5 +65,5 @@
       "sha256": "150b5e82a5937cb25b3f559b7408d15d6f0002cc9ffb46d9587aaa0250cf140e"
     }
   ],
-  "integration_version": "4.3.0"
+  "integration_version": "4.4.0"
 }

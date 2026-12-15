@@ -482,7 +482,7 @@ export function useWorkbench() {
 
   function resetAlgorithmSettings() {
     if (!current.value || locked.value) return
-    current.value.draft = normalizeSettings({ ...current.value.draft, threshold: current.value.draft.incrementId === 'increment_002_fire_smoke' ? .25 : current.value.draft.threshold, ...inspectionDefaults, personConfidence: undefined, tracker: undefined, confirmation: undefined, fireSmoke: undefined })
+    current.value.draft = normalizeSettings({ ...current.value.draft, threshold: current.value.draft.incrementId === 'increment_002_fire_smoke' ? .25 : current.value.draft.threshold, ...inspectionDefaults, tracker: undefined, confirmation: undefined, fireSmoke: undefined })
   }
 
   function saveSettings() {

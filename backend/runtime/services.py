@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from pathlib import Path
 from importlib.util import find_spec
-from common.config import INCREMENT
 from common.roi import crop_roi, map_annotations
 from increments.increment_002_fire_smoke.inference import FireSmokeDetector, ROOT as FIRE_ROOT
 from increments.increment_001_ppe.inference import PPEDetector, SnapshotSession
@@ -104,11 +103,11 @@ class ServiceRegistry:
 def default_registry():
     registry = ServiceRegistry()
     registry.register(IncrementService({
-        'id': 'increment_001_ppe', 'name': '增量1 · 不规范着装检测', 'version': '4.3.0',
+        'id': 'increment_001_ppe', 'name': '增量1 · 不规范着装检测', 'version': '4.4.0',
         'category': '工地防护用品', 'metricLabel': '违规人数',
         'description': '默认每分钟巡检一次，3 秒内均匀采样 15 帧。确认缺少安全帽或反光背心时计为违规并标红，其余人员按合规统计并标绿，包括穿戴证据不足者。',
         'requiresRegion': False, 'supportsEvents': False, 'streamProtocol': 'frame_ack_v1',
-    }, PPEDetector, lambda: all((INCREMENT / 'weights' / f).is_file() for f in ('best.pt', 'yolo11s.pt')) and find_spec('ultralytics') is not None))
+    }, PPEDetector, lambda: PPEDetector.weights_available() and find_spec('ultralytics') is not None))
     registry.register(IncrementService({
         'id': 'increment_002_fire_smoke', 'name': '增量2 · 明火、烟雾检测', 'version': '1.2.0',
         'category': '物体与环境状态检测', 'metricLabel': '明火、烟雾数量',

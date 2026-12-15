@@ -1,5 +1,6 @@
 """增量 1。先在输入源 ROI 检出人员，再按人裁剪并在一次短巡检内确认装备。"""
 from copy import deepcopy
+from functools import lru_cache
 import math
 from pathlib import Path
 from threading import Lock
@@ -89,11 +90,29 @@ def build_output(observations, decisions, shape, **metadata):
 
 
 class PPEDetector:
+    @staticmethod
+    def _read_config(config_path):
+        path = Path(config_path).resolve()
+        config = yaml.safe_load(path.read_text(encoding='utf-8'))
+        return config, path.parent/config['ppe_weights'], path.parent/config['person_weights']
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _default_weights():
+        # 注册表每帧检查可用性。只缓存配置中的路径，仍检查权重文件是否存在。
+        _, ppe, person = PPEDetector._read_config(ROOT/'config.yaml')
+        return ppe, person
+
+    @classmethod
+    def weights_available(cls):
+        try:
+            return all(path.is_file() for path in cls._default_weights())
+        except (OSError, yaml.YAMLError, KeyError, TypeError):
+            return False
+
     def __init__(self, config_path=ROOT/'config.yaml'):
         self.root = Path(config_path).resolve().parent
-        self.config = yaml.safe_load(Path(config_path).read_text(encoding='utf-8'))
-        self.weights = self.root/self.config['ppe_weights']
-        self.person_weights = self.root/self.config['person_weights']
+        self.config, self.weights, self.person_weights = self._read_config(config_path)
         for path in (self.weights, self.person_weights):
             if not path.is_file():
                 raise FileNotFoundError(path)

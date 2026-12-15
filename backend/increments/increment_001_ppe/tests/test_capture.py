@@ -61,7 +61,7 @@ class SamplingPredictionTests(unittest.TestCase):
             out, data = self.infer(n*200, roi=(.251,.201,.749,.799))
             self.assertEqual(data['roi_px'], [100,80,300,320])
             self.assertEqual(data['model']['ppe_confidence'],.33)
-            self.assertEqual(data['model']['person_confidence'],.1)
+            self.assertEqual(data['model']['person_confidence'],.6)
             self.assertFalse(data['model']['vest_review'])
             row, = data['people']
             self.assertEqual(row['track_id'], 1)

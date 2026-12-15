@@ -155,7 +155,7 @@ class Settings(BaseModel):
     roi: tuple[float, float, float, float] | None = None
     dangerArea: DangerAreaSettings = Field(default_factory=DangerAreaSettings)
     fireSmoke: FireSmokeSettings = Field(default_factory=FireSmokeSettings)
-    personConfidence: float = Field(default=.1, ge=.01, le=.99)
+    personConfidence: float = Field(default=.6, ge=.01, le=.99)
     tracker: TrackerSettings = Field(default_factory=TrackerSettings)
     confirmation: ConfirmationSettings = Field(default_factory=ConfirmationSettings)
 

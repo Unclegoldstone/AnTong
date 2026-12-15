@@ -41,7 +41,7 @@ class FakeYOLO:
 def detector(loaded=True):
     model=PPEDetector.__new__(PPEDetector)
     model.config={'device':'auto','person_image_size':960,'ppe_image_size':640,
-        'person_confidence':.1,'padding':.1,'batch_size':8,'min_person_height':120,'max_part_overlap':.4,'min_votes':8,'vote_ratio':.9,'strong_conflict':.75,'vest_negative_margin':-.18}
+        'person_confidence':.6,'padding':.1,'batch_size':8,'min_person_height':120,'max_part_overlap':.4,'min_votes':8,'vote_ratio':.9,'strong_conflict':.75,'vest_negative_margin':-.18}
     model.person_weights=Path('person.pt'); model.weights=Path('ppe.pt')
     model._lock=Lock(); model.load_count=0; model.device='cpu'
     model._person_model=FakeYOLO(True) if loaded else None

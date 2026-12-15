@@ -1,6 +1,6 @@
 import type { AlarmRecord, Box, Settings, Source, Stats, Metric, TrackerSettings, ConfirmationSettings, FireSmokeSettings, DisplaySettings, DangerAreaSettings } from './types'
 
-export const inspectionDefaults = { inspectionInterval: 60, inspectionWindow: 3, inspectionSamples: 15, vestReview: 'auto' } as const
+export const inspectionDefaults = { personConfidence: .6, inspectionInterval: 60, inspectionWindow: 3, inspectionSamples: 15, vestReview: 'auto' } as const
 
 // 旧快照间隔控制单帧检测。已有输入源也从标准巡检周期开始，避免意外高频推理。
 export function normalizeSettings(s: Settings): Settings & { personConfidence: number; tracker: TrackerSettings; confirmation: ConfirmationSettings; inspectionInterval: number; inspectionWindow: number; inspectionSamples: number; fireSmoke: FireSmokeSettings; dangerArea: DangerAreaSettings } {
@@ -10,7 +10,8 @@ export function normalizeSettings(s: Settings): Settings & { personConfidence: n
     inspectionWindow: s.inspectionWindow ?? inspectionDefaults.inspectionWindow,
     inspectionSamples: s.inspectionSamples ?? inspectionDefaults.inspectionSamples,
     vestReview: s.vestReview ?? inspectionDefaults.vestReview,
-    dangerArea: { model: 'yolo11m', regions: [], confirm: .5, recover: 1, lost: 1, cooldown: 3, ...s.dangerArea }, fireSmoke: { interval: .2, fire_window: 2, fire_ratio: .4, smoke_confidence: .35, fire_fast_confidence: .5, smoke_window: 3, smoke_ratio: .7, end_after: 5, ...s.fireSmoke }, personConfidence: s.personConfidence ?? .1,
+    personConfidence: s.personConfidence ?? inspectionDefaults.personConfidence,
+    dangerArea: { model: 'yolo11m', regions: [], confirm: .5, recover: 1, lost: 1, cooldown: 3, ...s.dangerArea }, fireSmoke: { interval: .2, fire_window: 2, fire_ratio: .4, smoke_confidence: .35, fire_fast_confidence: .5, smoke_window: 3, smoke_ratio: .7, end_after: 5, ...s.fireSmoke },
     tracker: { track_high_thresh: .25, track_low_thresh: .1, new_track_thresh: .25, track_buffer: 30, match_thresh: .8, fuse_score: true, ...s.tracker },
     confirmation: { window: 1, min_samples: 3, ratio: .8, min_span: .3, stale: 1.5, lost_timeout: 2, ...s.confirmation },
   }

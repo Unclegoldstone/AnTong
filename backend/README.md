@@ -67,7 +67,7 @@ python -m unittest discover -s tests -v
 
 ## 保留范围
 
-增量只保留推理封装、配置、权重及清单、来源说明和测试代码。未复制原项目示例图片/视频、训练数据、图表、runs、output、outputs、未使用权重、Git 历史。增量 1 的 `weights` 目录含 `yolo11s.pt`、`best.pt` 和 ZA_3 背心复核所用的 `mobilenet_v3_small-047dcff4.pth` 与 `vest_za3.npz`。原项目目录保持完整。
+增量只保留推理封装、配置、权重及清单、来源说明和测试代码。未复制原项目示例图片/视频、训练数据、图表、runs、output、outputs、Git 历史。增量 1 默认使用 `antong_person_1215.pt` 定位人员（阈值 0.60），保留 `yolo11s.pt` 供回退。装备检测继续使用 `best.pt`，ZA_3 背心复核沿用 `mobilenet_v3_small-047dcff4.pth` 与 `vest_za3.npz`。原项目目录保持完整。
 
 上传视频与任务摘要存放 `data/videos`、`data/results`。不属于增量包测试数据。服务重启后上传视频可保留，但内存任务不恢复。结果按帧发送，默认不保存所有帧图像或完整输出视频。
 

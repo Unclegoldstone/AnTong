@@ -10,7 +10,7 @@
 
 | 前端参数 | API 字段 | 默认值 |
 |---|---|---:|
-| 人员检测阈值 | personConfidence | 0.10 |
+| 人员检测阈值 | personConfidence | 0.60 |
 | 高分检测阈值 | tracker.track_high_thresh | 0.25 |
 | 低分检测阈值 | tracker.track_low_thresh | 0.10 |
 | 新轨迹阈值 | tracker.new_track_thresh | 0.25 |

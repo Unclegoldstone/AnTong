@@ -1,4 +1,8 @@
-# 增量 1 · 安全帽和反光背心定期巡检（4.3.0）
+# 增量 1 · 安全帽和反光背心定期巡检（4.4.0）
+
+4.4.0 将人员定位切换至厂房样本微调的 YOLO11s（`weights/antong_person_1215.pt`）。人员阈值默认 0.60，装备检测阈值仍为 0.25。旧输入源显式保存的人员阈值继续有效。若要采用新值，可在“分析设置”中单独修改人员检测阈值，再开始新任务。
+
+本次微调只覆盖 `person` 类。样本来自同一天的 C06、C24、C27，按巡检轮次分为 55 张训练图、15 张验证图和 19 张测试图。标签由 AI 复核，尚待人工验收。安全帽、反光背心权重及投票规则保持不变。
 
 4.3.0 增加可选的[训练数据采集](../../../docs/training-capture.md)。`capture.py` 在每次实际推理后生成预标注，`runtime/training_capture.py` 将预标注与完整画面异步写入独立目录。检测、投票和统计规则沿用 4.2.0。
 
@@ -15,7 +19,7 @@
   "inspectionInterval": 60,
   "inspectionWindow": 3,
   "inspectionSamples": 15,
-  "personConfidence": 0.10,
+  "personConfidence": 0.60,
   "vestReview": "auto"
 }
 ```
@@ -50,6 +54,12 @@
 巡检完成帧的 `annotations` 使用完整原图的归一化坐标。确认缺少任一装备的人员显示红框（`improper_attire`），其余人员显示无文字绿框（`compliant_attire`）。可在当前输入源的「画面标记设置」中开关「规范着装人员绿框」，实时画面、快照和导出视频共用此设置。“违规记录”中可独立切换“未违规人员绿框”。绿框仅用于查看整帧，不生成对象截图。
 
 `attributes.helmet` 与 `attributes.vest` 中 `true` 表示确认穿戴，`false` 表示确认缺失，`null` 表示该装备证据不足。只要有一项为 `false` 就判违规，否则按合规统计。绿框也可能出现在两项都为 `null` 的人员身上。其他帧不沿用人员框，读取新结论时应检查 `inspection.status`。
+
+## 权重切换
+
+更新后需重启后端以重新加载共享模型。开启训练采集后，预测 JSON 的 model.person_weights 和 model.person_confidence 记录实际文件名及阈值。服务按 config.yaml 检查当前两份权重，缺文件时增量不可用。
+
+保留 weights/yolo11s.pt 供回退。临时切回原模型时将 config.yaml 的 person_weights 改为 weights/yolo11s.pt，重启后端，并在使用的输入源中将人员阈值设回 0.10。若要完整恢复旧版本的前后端默认值，请一并回退本次版本更新。
 
 ## 来源与许可记录
 

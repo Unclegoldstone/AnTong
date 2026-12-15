@@ -8,7 +8,9 @@ test('旧配置补齐算法参数且各输入源的嵌套设置独立', () => {
   const b = normalizeSettings(old)
   a.tracker.track_buffer = 99
   assert.equal(b.tracker.track_buffer, 30)
-  assert.equal(a.personConfidence, .1)
+  assert.equal(a.personConfidence, .6)
+  assert.equal(normalizeSettings({ ...old, personConfidence: .1 }).personConfidence, .1)
+  assert.equal(a.threshold, .25)
   assert.equal(validateSettings(a), null)
 })
 

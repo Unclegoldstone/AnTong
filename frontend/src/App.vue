@@ -13,7 +13,7 @@ import SnapshotPanel from './components/SnapshotPanel.vue'
 import IndustrialScene from './components/IndustrialScene.vue'
 import { api } from './api'
 import { useWorkbench } from './composables/useWorkbench'
-import { clock, fileSize, normalizedRect, statsCsv, alarmTime, dangerPolygonIssue, validateSettings } from './lib'
+import { clock, fileSize, normalizedRect, statsCsv, alarmTime, dangerPolygonIssue, validateSettings, inspectionDefaults } from './lib'
 import type { Box, Mode, Source, Detection } from './types'
 
 // 暂时隐藏C栏分析统计，恢复时设为true；统计数据仍照常更新。
@@ -645,7 +645,7 @@ function onMediaError() {
             <div class="parameter-row"><div><label for="fps">{{ mode === 'api' ? '播放上限' : '分析频率' }} <span>帧/秒</span></label><input id="fps" v-model.number="current.draft.sampleFps" type="number" min="1" max="25" step="1" :disabled="locked" /></div><div v-if="mode === 'mock'"><label for="duration">持续确认 <span>秒</span></label><input id="duration" v-model.number="current.draft.duration" type="number" min="0" max="60" step="0.5" :disabled="locked" /></div><div v-else><label>处理方式</label><div class="static-parameter">{{ current.draft.incrementId === 'increment_002_fire_smoke' ? '采样检测 + 时间确认' : current.draft.incrementId === 'increment_003_danger_area' ? '逐帧跟踪 + 入区确认' : '定期抽帧巡检' }}</div></div></div>
             <label v-if="source?.kind === 'file'" class="loop-option"><input v-model="source.loop" type="checkbox" :disabled="locked" />视频循环分析<small>每轮重新分析，直到手动停止。</small></label>
             <div v-if="mode === 'api' && current.draft.incrementId === 'increment_001_ppe'" class="algorithm-settings">
-              <label class="algorithm-field" for="person-confidence">人员检测阈值<input id="person-confidence" v-model.number="current.draft.personConfidence" type="number" min="0.01" max="0.99" step="0.01" :disabled="locked" /></label>
+              <label class="algorithm-field" for="person-confidence">人员检测阈值（默认 {{ inspectionDefaults.personConfidence.toFixed(2) }}）<input id="person-confidence" v-model.number="current.draft.personConfidence" type="number" min="0.01" max="0.99" step="0.01" :disabled="locked" /></label>
               <div class="algorithm-grid">
                 <label class="algorithm-field" for="inspection-interval">巡检周期（秒）<input id="inspection-interval" v-model.number="current.draft.inspectionInterval" type="number" min="3" max="3600" step="any" :disabled="locked" /></label>
                 <label class="algorithm-field" for="inspection-window">采样窗口（秒）<input id="inspection-window" v-model.number="current.draft.inspectionWindow" type="number" min="1" max="15" step="any" :disabled="locked" /></label>

@@ -1,10 +1,10 @@
 # 模型进程内共享。人员轨迹及票数仅在单路、单次巡检内保留。
-person_weights: weights/yolo11s.pt
+person_weights: weights/antong_person_1215.pt
 ppe_weights: weights/best.pt
 device: auto
 person_image_size: 960
 ppe_image_size: 640
-person_confidence: 0.10
+person_confidence: 0.60
 padding: 0.10
 batch_size: 8
 min_person_height: 120

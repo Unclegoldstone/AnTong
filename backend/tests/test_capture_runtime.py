@@ -97,7 +97,7 @@ class CaptureRuntimeTests(unittest.TestCase):
         self.assertEqual(by_time[60000]['people'],[])
         self.assertEqual(by_time[2800]['inspection']['status'],'completed')
         self.assertEqual(by_time[2800]['people'][0]['decision']['helmet_no'],15)
-        self.assertEqual(by_time[0]['model_version'],'4.3.0')
+        self.assertEqual(by_time[0]['model_version'],'4.4.0')
         self.assertEqual(len(list(self.manager.dataset_root.rglob('*.jpg'))),16)
         summary = json.loads((self.root/'results'/task.id/'summary.json').read_text(encoding='utf-8'))
         self.assertEqual(summary['training_capture'],status)
