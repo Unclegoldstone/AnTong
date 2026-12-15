@@ -70,6 +70,8 @@ class ServiceRegistry:
                     session.source_matches = any(Path(str(s)).stem.casefold() == 'za_3' for s in sources if s)
                 task.sessions[config.incrementId] = session
             session = task.sessions[config.incrementId]
+            if isinstance(session, SnapshotSession):
+                session.capture_enabled = task.capture_active()
             return service.infer(frame, config, session, task_id=task.id,
                 camera_id=task.request.input_id or task.request.source_id,
                 frame_id=task.frames, timestamp_ms=timestamp)
@@ -102,7 +104,7 @@ class ServiceRegistry:
 def default_registry():
     registry = ServiceRegistry()
     registry.register(IncrementService({
-        'id': 'increment_001_ppe', 'name': '增量1 · 不规范着装检测', 'version': '4.2.0',
+        'id': 'increment_001_ppe', 'name': '增量1 · 不规范着装检测', 'version': '4.3.0',
         'category': '工地防护用品', 'metricLabel': '违规人数',
         'description': '默认每分钟巡检一次，3 秒内均匀采样 15 帧。确认缺少安全帽或反光背心时计为违规并标红，其余人员按合规统计并标绿，包括穿戴证据不足者。',
         'requiresRegion': False, 'supportsEvents': False, 'streamProtocol': 'frame_ack_v1',

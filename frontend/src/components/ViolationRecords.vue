@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ChevronLeft, ChevronRight, Expand, FolderOpen, RefreshCw, X } from 'lucide-vue-next'
 import { api } from '../api'
 import type { Box, ViolationRecord } from '../types'
@@ -15,6 +15,14 @@ const total = ref(0)
 const busy = ref(false)
 const error = ref('')
 const single = ref(false)
+const greenBoxKey = 'antong:violations:showNonViolationBoxes'
+const showGreenBoxes = ref(false)
+try {
+  showGreenBoxes.value = localStorage.getItem(greenBoxKey) === 'true'
+} catch { /* 浏览器禁用存储时仍可在本页切换。 */ }
+watch(showGreenBoxes, enabled => {
+  try { localStorage.setItem(greenBoxKey, String(enabled)) } catch { /* 仅本页生效。 */ }
+})
 const pages = computed(() => Math.max(1, Math.ceil(total.value / 30)))
 const categories: Record<string, string> = {
   improper_attire: '不规范着装', intrusion: '危险区入侵',
@@ -129,11 +137,26 @@ defineExpose({ open })
         </nav>
       </section>
       <section :key="selected.id" class="evidence-detail" aria-label="违规记录详情">
-        <header><h3>{{ selected.source_code }} · {{ selected.source_name }}</h3><time>{{ time(selected) }}</time><span>{{ category(selected) }}</span></header>
+        <header>
+          <h3>{{ selected.source_code }} · {{ selected.source_name }}</h3>
+          <time>{{ time(selected) }}</time>
+          <span>{{ category(selected) }}</span>
+          <label class="evidence-green-toggle">
+            <input v-model="showGreenBoxes" type="checkbox" />
+            未违规人员绿框
+          </label>
+        </header>
+        <p v-if="showGreenBoxes && !selected.non_violation_boxes?.length" class="evidence-green-note" role="status">
+          {{ selected.non_violation_boxes ? '本帧未检测到其他人员' : '这条记录未保存其他人员的位置，无法显示绿框' }}
+        </p>
         <div class="evidence-frame">
           <a :href="api.violationImage(baseUrl, selected.id)" target="_blank" rel="noreferrer" aria-label="查看完整违规帧原图"
              :style="{ aspectRatio: selected.width / selected.height, width: 'min(100%, ' + 46 * selected.width / selected.height + 'vh)' }">
             <img :src="api.violationImage(baseUrl, selected.id)" alt="违规帧" />
+            <template v-if="showGreenBoxes">
+              <span v-for="(coords, index) in selected.non_violation_boxes" :key="'green-' + index"
+                    class="evidence-box non-violation" :style="boxStyle(coords)" aria-hidden="true"></span>
+            </template>
             <span v-for="(box, index) in selected.output.annotations" :key="box.id" class="evidence-box" :style="boxStyle(box.coordinates)">
               <b v-if="selected.output.annotations.length > 1">{{ index + 1 }}</b>
             </span>
@@ -181,11 +204,15 @@ defineExpose({ open })
 .evidence-detail header { display:flex; align-items:center; flex-wrap:wrap; gap:6px 14px; min-height:24px; margin-bottom:8px }
 .evidence-detail h3 { font-size:14px; overflow-wrap:anywhere }
 .evidence-detail header span { margin-left:auto }
+.evidence-green-toggle { display:inline-flex; align-items:center; gap:6px; min-height:24px; font-size:12px; white-space:nowrap; cursor:pointer }
+.evidence-green-toggle input[type="checkbox"] { margin:0; padding:0; width:14px; height:14px; min-height:0; accent-color:#15803d; cursor:pointer }
+.evidence-green-note { margin:0 0 8px; color:#786b72; font-size:12px; text-align:right }
 .evidence-frame { border-radius:7px; background:#1b2021; display:flex; justify-content:center; overflow:hidden }
 .evidence-frame a, .evidence-people a { display:block; position:relative; overflow:hidden }
 .evidence-frame img, .evidence-people img { width:100%; height:100%; display:block; object-fit:contain }
 .expand-frame { position:absolute; top:10px; right:10px; color:white; filter:drop-shadow(0 0 3px #000) }
-.evidence-box { position:absolute; border:2px solid #f43131 }
+.evidence-box { position:absolute; border:2px solid #f43131; pointer-events:none }
+.evidence-box.non-violation { border-color:#16a34a }
 .evidence-box b, .evidence-people b { position:absolute; top:0; left:0; font-size:11px; color:#fff; padding:2px 5px; background:#b72533; border-bottom-right-radius:4px }
 .evidence-detail h4 { display:flex; gap:8px; align-items:center; margin:14px 0 9px; font-size:13px }
 .evidence-people { display:grid; grid-template-columns:repeat(auto-fill,minmax(109px,1fr)); gap:10px }

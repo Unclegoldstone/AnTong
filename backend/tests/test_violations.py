@@ -59,6 +59,7 @@ class ViolationTests(unittest.TestCase):
             self.assertTrue(store.contained(record['image_path']).read_bytes().startswith(b'\xff\xd8'))
             self.assertEqual(record['output']['annotations'][0]['coordinates'],[.1,.2,.3,.4])
             self.assertEqual(record['categories'],['improper_attire'])
+            self.assertEqual(record['non_violation_boxes'],[])
             self.assertEqual([(m['key'],m['value']) for m in record['output']['statistics']],[('improper_attire',1)])
             self.assertEqual([a['class_name'] for a in record['output']['annotations']],['improper_attire'])
             self.assertEqual(record['timestamp']['source'],'ocr')
@@ -67,7 +68,10 @@ class ViolationTests(unittest.TestCase):
     def test_no_records_for_compliant_cached_or_fire_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             reader=ocr();store=ViolationStore(tmp,reader)
-            records=store.save(task(),np.zeros((80,120,3),np.uint8),[output(0),output(sampled=False),output(increment='increment_002_fire_smoke')],0,SAVED)
+            compliant=output(0)
+            compliant.annotations.append(Annotation(id='green',coordinates=(.3,.1,.6,.8),label='',
+                class_name='compliant_attire',confidence=.8,level='normal'))
+            records=store.save(task(),np.zeros((80,120,3),np.uint8),[compliant,output(sampled=False),output(increment='increment_002_fire_smoke')],0,SAVED)
             self.assertEqual(records,[]);reader.read.assert_not_called();self.assertEqual(store.query()['total'],0)
 
     def test_legacy_single_item_metrics_do_not_trigger_new_records(self):
@@ -93,6 +97,7 @@ class ViolationTests(unittest.TestCase):
             self.assertEqual(len(record['output']['statistics']),1)
             self.assertEqual(record['output']['statistics'][0]['key'],'improper_attire')
             self.assertEqual([a['id'] for a in record['output']['annotations']],['a'])
+            self.assertEqual(record['non_violation_boxes'],[[.5,.2,.7,.8]])
             self.assertEqual(len(mixed.statistics),2)
             self.assertEqual(len(mixed.annotations),3)
 
@@ -101,6 +106,7 @@ class ViolationTests(unittest.TestCase):
             store=ViolationStore(tmp,ocr());frame=np.zeros((80,120,3),np.uint8)
             rid=store.save(task(),frame,[output()],0,SAVED)[0]
             legacy,path=store.get(rid)
+            legacy.pop('non_violation_boxes')
             legacy['categories']=['no_hardhat']
             legacy['tag']='1-1-0'
             legacy['model_version']='2.1.0'
@@ -134,7 +140,19 @@ class ViolationTests(unittest.TestCase):
             self.assertEqual(path.name,'08-48-21_[2-1].json')
             self.assertEqual([box['id'] for box in record['output']['annotations']], ['intruder'])
             self.assertEqual(len(intrusion.annotations),3)
+            self.assertEqual(record['non_violation_boxes'], [[.4,.3,.6,.9]])
             with patch('api.violations.manager',SimpleNamespace(evidence=store)),TestClient(app) as client:
+                listed=client.get('/api/v1/violations').json()['items'][0]
+                detail=client.get(f'/api/v1/violations/{rid}').json()
+                for result in (listed,detail):
+                    self.assertEqual(result['non_violation_boxes'], [[.4,.3,.6,.9]])
+                    self.assertEqual([box['id'] for box in result['output']['annotations']], ['intruder'])
+                record.pop('non_violation_boxes')
+                record['output']['annotations']=intrusion.model_dump(mode='json')['annotations']
+                store.atomic_json(path,record)
+                before=path.read_bytes()
+                self.assertEqual(store.get(rid)[0],detail)
+                self.assertEqual(path.read_bytes(),before)
                 response=client.get(f'/api/v1/violations/{rid}/people/0')
                 self.assertEqual(response.headers['content-type'],'image/jpeg')
                 crop=cv2.imdecode(np.frombuffer(response.content,np.uint8),cv2.IMREAD_COLOR)
@@ -163,7 +181,13 @@ class ViolationTests(unittest.TestCase):
             rid,=store.save(task(),frame,[output()],0,SAVED)
             record,path=store.get(rid)
             record['review']={'status':'false_positive','revision':1,'note':'人工备注'}
-            record['output']['annotations'].append(dict(record['output']['annotations'][0], id='normal', class_name='Person', level='normal'))
+            record.pop('non_violation_boxes')
+            normal=dict(record['output']['annotations'][0], id='normal', class_name='Person', level='normal',
+                        coordinates=[.45,.2,.8,.9])
+            record['output']['annotations'].extend([
+                normal, dict(normal,id='helmet',class_name='Hardhat'), dict(normal,id='zone',type='polygon'),
+                dict(normal,id='invalid',coordinates=[.4,.2,None,.9]), dict(normal,id='outside',coordinates=[-.2,0,.8,.9]),
+                dict(normal,id='flat',coordinates=[.5,0,.5,1])])
             store.atomic_json(path,record)
             before=path.read_bytes()
             with store.connect() as db:
@@ -172,6 +196,7 @@ class ViolationTests(unittest.TestCase):
             fresh=ViolationStore(tmp,ocr())
             self.assertEqual(fresh.query()['total'],1)
             self.assertNotIn('review', fresh.query()['items'][0])
+            self.assertEqual(fresh.query()['items'][0]['non_violation_boxes'], [[.45,.2,.8,.9]])
             self.assertEqual([b['id'] for b in fresh.get(rid)[0]['output']['annotations']], ['a'])
             fresh.save(task(),frame,[output()],1000,SAVED)
             with patch('api.violations.manager',SimpleNamespace(evidence=fresh)),TestClient(app) as client:

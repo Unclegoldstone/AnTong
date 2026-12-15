@@ -27,6 +27,7 @@ export interface Source {
   speaker?: SpeakerSettings
   recordingCode?: string
   recordViolations?: boolean
+  collectTrainingData?: boolean
   ocrRoi?: Box
   roi?: Box
   id: string
@@ -166,6 +167,15 @@ export interface IncrementSnapshot {
   cycle: number
   output: IncrementOutput
 }
+export interface TrainingCapture {
+  enabled: boolean
+  stopped: boolean
+  saved: number
+  pending: number
+  dropped: number
+  bytes: number
+  error: string | null
+}
 export interface TaskState {
   background?: boolean
   streamConnected?: boolean
@@ -174,6 +184,7 @@ export interface TaskState {
   speakerStatus?: SpeakerJob | null
   violationRecords?: number
   recordingError?: string | null
+  trainingCapture?: TrainingCapture
   snapshots?: Record<string, IncrementSnapshot>
   videoExport?: VideoExportJob
   alarmRecords?: AlarmRecord[]
@@ -282,6 +293,7 @@ export interface FramePacket {
   speaker_status?: SpeakerJob | null
   violation_records?: number
   recording_error?: string | null
+  training_capture?: TrainingCapture
   seek_seq?: number
   segment_index?: number
   segment_frames?: number
@@ -336,6 +348,8 @@ export interface InspectionPage {
   totals: InspectionCounts & { completed: number; incomplete: number; violating_inspections: number }
 }
 export interface ViolationRecord {
+  // Full-frame overlay only. The indexed person crops refer to output.annotations.
+  non_violation_boxes?: Box[]
   overview_path?: string | null
   person_images?: {
     image_path: string

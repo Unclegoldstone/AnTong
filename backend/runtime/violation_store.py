@@ -1,4 +1,4 @@
-"""JPG原图和JSON证据是事实来源；SQLite仅提供检索，索引丢失可重建。"""
+"""从违规证据 JSON、按日巡检记录 JSONL 和旧版巡检 JSON 重建 SQLite 检索索引。"""
 from datetime import datetime
 from contextlib import contextmanager
 import hashlib
@@ -63,6 +63,25 @@ def _violation_box(increment, box):
         return False
     # 旧版人员、装备分开标框。复用当时判定，不能把普通人员或装备框当作违规对象。
     return kind == 'improper_attire' or (kind == 'Person' and box.get('level') == 'warning')
+
+
+def _non_violation_boxes(increment, annotations):
+    """非违规人员仅保存整帧叠加所需的归一化坐标，不参与证据编号或裁剪。"""
+    classes = {PPE: ('compliant_attire', 'Person'), DANGER: ('danger_person',)}.get(increment, ())
+    boxes = []
+    for box in annotations:
+        if (box.get('type', 'bbox') != 'bbox' or box.get('level') != 'normal'
+                or box.get('class_name') not in classes):
+            continue
+        coords = box.get('coordinates')
+        if not isinstance(coords, (list, tuple)) or len(coords) != 4:
+            continue
+        if not all(type(v) in (int, float) for v in coords):
+            continue
+        x1, y1, x2, y2 = coords
+        if 0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1:
+            boxes.append(list(coords))
+    return boxes
 
 
 def crop_bounds(coordinates, shape):
@@ -131,8 +150,34 @@ class ViolationStore:
             (item['id'], item['source_code'], item['date'], item['task_id'], item['saved_at'],
              int(item['inspection']['status'] == 'completed'), json.dumps(item, ensure_ascii=False)))
 
+    def _append_inspection(self, summary):
+        path = self.contained(f"{summary['source_code']}/{summary['date']}/inspections/history.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(summary, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+        with path.open('a+b') as archive:
+            # 上次中断可能留下半行。先补换行，避免下条完整记录与残行粘连。
+            if archive.seek(0, os.SEEK_END):
+                archive.seek(-1, os.SEEK_END)
+                if archive.read(1) != b'\n':
+                    line = b'\n' + line
+            archive.write(line)
+
     def rebuild_index(self):
         with self.lock, self.connect() as db:
+            for path in self.root.glob('*/*/inspections/history.jsonl'):
+                try:
+                    with self.contained(path).open('rb') as archive:
+                        for line in archive:
+                            try:
+                                item = json.loads(line)
+                                if isinstance(item, dict) and item.get('record_type') == 'ppe_inspection':
+                                    self._index_inspection(db, item)
+                            except (ValueError, TypeError, KeyError, sqlite3.ProgrammingError):
+                                # 单条记录损坏（包括截断的 UTF-8）不影响同日其余记录。
+                                continue
+                except (OSError, ValueError):
+                    continue
+            # 保留旧版逐轮 JSON 和含巡检摘要的违规证据。
             for path in self.root.glob('*/*/*/*.json'):
                 try:
                     record = json.loads(self.contained(path).read_text(encoding='utf-8'))
@@ -223,15 +268,15 @@ class ViolationStore:
             summary = self._inspection(task, ppe, source_code, media_ms, occurred_at)
         if summary:
             with self.lock, self.connect() as db:
+                # 同一目录可能被多个存储实例使用，先取得写锁再查重和追加。
+                db.execute('BEGIN IMMEDIATE')
                 if db.execute('SELECT 1 FROM inspections WHERE id=?', (summary['id'],)).fetchone():
                     outputs = [out for out in outputs if out is not ppe]
                     summary = None
                 elif not triggers(ppe):
-                    # 无违规或未完成的巡检只落统计，禁止调用 OCR 或保存图片。
-                    path = self.contained(f"{source_code}/{summary['date']}/inspections/{summary['id']}.json")
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    self.atomic_json(path, summary)
+                    # 无违规和未完成巡检共用每路每天一份日志，追加失败时回滚索引。
                     self._index_inspection(db, summary)
+                    self._append_inspection(summary)
                     summary = None
         return self._save_violations(task, frame, outputs, media_ms, occurred_at, summary)
 
@@ -259,6 +304,8 @@ class ViolationStore:
         records = []
         with self.lock, self.connect() as db:
             for output, kinds in candidates:
+                non_violation_boxes = _non_violation_boxes(
+                    output.increment_id, (box.model_dump() for box in output.annotations))
                 if output.increment_id == PPE:
                     if summary and db.execute('SELECT 1 FROM inspections WHERE id=?', (summary['id'],)).fetchone():
                         continue
@@ -290,6 +337,7 @@ class ViolationStore:
                     'source_file':task.metadata.get('name'), 'cycle_index':task.cycle_index, 'segment_index':task.segment_index,
                     'frame_id':output.frame_id, 'width':frame.shape[1], 'height':frame.shape[0], 'tag':tag,
                     'categories':kinds, 'output':output.model_dump(mode='json'),
+                    'non_violation_boxes':non_violation_boxes,
                     'settings':next(c.model_dump(mode='json') for c in task.request.selected_algorithms() if c.incrementId==output.increment_id),
                     'model_version':task.model_versions.get(output.increment_id),
                     'image_path':str(path.relative_to(self.root)), 'image_format':'jpg', 'image_quality':90}
@@ -331,6 +379,11 @@ class ViolationStore:
                 if 'unknown' in metrics and 'compliant' in metrics:
                     metrics['compliant']['value'] += metrics.pop('unknown')['value']
                     output['statistics'] = list(metrics.values())
+            if 'non_violation_boxes' not in record:
+                # 部分旧记录只保存了违规框，缺失坐标时不根据人数推测位置。
+                boxes = _non_violation_boxes(record['increment_id'], output['annotations'])
+                if boxes:
+                    record['non_violation_boxes'] = boxes
             output['annotations'] = [box for box in output['annotations']
                                      if _violation_box(record['increment_id'], box)]
             if 'person_images' in record:

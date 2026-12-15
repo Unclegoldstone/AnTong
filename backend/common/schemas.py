@@ -196,6 +196,7 @@ class SpeakerSettings(BaseModel):
 class TaskRequest(BaseModel):
     speaker: SpeakerSettings = Field(default_factory=SpeakerSettings)
     record_violations: bool = False
+    collect_training_data: bool = Field(default=False, strict=True)
     source_code: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     source_name: str = Field(default='', max_length=120)
     ocr_roi: tuple[float,float,float,float] = (0.,0.,1.,.2)
@@ -272,5 +273,6 @@ class VideoExportRequest(TaskRequest):
     def validate_export_source(self):
         if self.source_type != "file" or self.loop or self.start_position_ms:
             raise ValueError("导出仅支持本地视频，从头到尾处理一遍")
+        self.collect_training_data = False
         self.speaker.enabled = False
         return self

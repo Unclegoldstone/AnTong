@@ -1,4 +1,4 @@
-import type { IncrementOutput, Settings, Source, TaskState } from './types'
+import type { IncrementOutput, Settings, Source, TaskState, TrainingCapture } from './types'
 import { normalizeSettings, primaryCount } from './lib.ts'
 
 export interface ServerTask {
@@ -35,7 +35,18 @@ export interface ServerTask {
   reason?: string | null
   violation_records?: number
   recording_error?: string | null
+  training_capture?: TrainingCapture
   alarm_records?: import('./types').AlarmRecord[]
+}
+
+// 轮询和画面解码异步返回。延迟到达的旧帧不能撤回已保存的计数或自动停止提示。
+export function updateTrainingCapture(task: TaskState, incoming?: TrainingCapture) {
+  if (!incoming) return
+  const last = task.trainingCapture
+  if (last && (last.saved > incoming.saved || last.dropped > incoming.dropped ||
+      (last.stopped && !incoming.stopped) ||
+      last.saved + last.dropped + last.pending > incoming.saved + incoming.dropped + incoming.pending)) return
+  task.trainingCapture = incoming
 }
 
 // Restore the backend's actual task, never create a replacement on page reload.
@@ -53,6 +64,7 @@ export function restoreServerTask(task: TaskState, source: Source, snapshot: Ser
   }
   if (changed) {
     task.snapshots = {}
+    task.trainingCapture = undefined
     task.history = []
     task.streamConnected = false
   }
@@ -89,6 +101,7 @@ export function restoreServerTask(task: TaskState, source: Source, snapshot: Ser
   task.hasSeek = snapshot.seek_seq > 0
   task.violationRecords = snapshot.violation_records || 0
   task.recordingError = snapshot.recording_error || null
+  updateTrainingCapture(task, snapshot.training_capture)
   task.alarmRecords = (snapshot.alarm_records || []).slice(-500)
   task.outputs = Object.fromEntries(snapshot.outputs.map(output => [output.increment_id, output]))
   task.output = task.outputs[task.draft.incrementId] || snapshot.last_output || undefined

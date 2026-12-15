@@ -2,6 +2,8 @@
 
 增量 1 按周期采样，在短窗口内关联人员并分别核实安全帽和反光背心。以最后一张采样图中的人员为准，确认任意一项缺失即计违规。其余人员按合规统计，包括穿戴证据不足者。参数、统计口径与模型来源见[增量 1 说明](increments/increment_001_ppe/README.md)。
 
+创建任务时设置 `collect_training_data: true` 可采集增量 1 实际推理的整帧图片和预测 JSON。此功能默认关闭，独立于 `record_violations`。用法、接口及坐标定义见[采集说明](../docs/training-capture.md)。
+
 ## 启动
 
 已使用本机 `C:\Users\12489\anaconda3\envs\AnTong\python.exe` 验证。建议独立 AnTong 环境，避免修改系统 Python。
@@ -101,6 +103,6 @@ A 栏支持独立输入源实例的添加、编辑、删除与内容绑定，同
 
 页面默认勾选“自动保存增量1巡检和增量3违规记录”。直接创建任务时传 `record_violations=true`，建议同时提供 `source_code` 和 `source_name`。关闭该开关后，增量 1 不写入巡检历史和违规证据。导出视频和单图预览也不留档。
 
-默认目录为项目根目录 `outputs/bads/`，可通过全局设置更改。无违规和未完成的巡检仅写入 `源编号/保存日期/inspections/` 下的 JSON。有违规时，每轮向 `源编号/证据日期/increment_001_ppe/` 写入一套末帧原图、标注全景、各违规人员裁剪图及含 `inspection_summary` 的 JSON。违规图片优先使用 RapidOCR 识别的画面时间。无法识别时录像归入 `unknown_date` 并保留视频时间位置，摄像头使用系统时间。
+默认目录为项目根目录 `outputs/bads/`，可通过全局设置更改。无违规和未完成的巡检按输入源和系统保存日期合并到 `源编号/保存日期/inspections/history.jsonl`，每轮追加一行。重建索引时也会读取旧的单条巡检 JSON。有违规时，每轮向 `源编号/证据日期/increment_001_ppe/` 写入一套末帧原图、标注全景、各违规人员裁剪图及含 `inspection_summary` 的 JSON。违规图片优先使用 RapidOCR 识别的画面时间。无法识别时录像归入 `unknown_date` 并保留视频时间位置，摄像头使用系统时间。
 
 “违规记录”展示违规帧和对应对象截图。“巡检历史”展示各轮统计。`GET /api/v1/violations/inspections` 支持 `source`（源编号）、`date`（保存日期）、`task_id`、`page`、`page_size`。汇总覆盖全部匹配页，未完成的记录单列，不计入总人次及违规人次。相同人员在不同巡检中重复出现时分别计数。

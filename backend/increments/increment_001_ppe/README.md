@@ -1,4 +1,6 @@
-# 增量 1 · 安全帽和反光背心定期巡检（4.2.0）
+# 增量 1 · 安全帽和反光背心定期巡检（4.3.0）
+
+4.3.0 增加可选的[训练数据采集](../../../docs/training-capture.md)。`capture.py` 在每次实际推理后生成预标注，`runtime/training_capture.py` 将预标注与完整画面异步写入独立目录。检测、投票和统计规则沿用 4.2.0。
 
 本增量在一个短采样窗口内关联人员，分别核实安全帽和反光背心。只要确认缺少其中一项，就把该人计入本轮违规人数。反光背心对应 `Safety Vest`，不能据此判断任意厂服是否符合要求。
 
@@ -45,7 +47,7 @@
 
 每名人员只计入一类，`total_people = compliant + improper_attire`。缺失项目允许重叠，`improper_attire = no_helmet + no_vest - both_missing`。
 
-巡检完成帧的 `annotations` 使用完整原图的归一化坐标。确认缺少任一装备的人员显示红框（`improper_attire`），其余人员显示无文字绿框（`compliant_attire`）。可在当前输入源的「画面标记设置」中开关「规范着装人员绿框」，实时画面、快照和导出视频共用此设置。绿框不进入违规记录和人员截图。
+巡检完成帧的 `annotations` 使用完整原图的归一化坐标。确认缺少任一装备的人员显示红框（`improper_attire`），其余人员显示无文字绿框（`compliant_attire`）。可在当前输入源的「画面标记设置」中开关「规范着装人员绿框」，实时画面、快照和导出视频共用此设置。“违规记录”中可独立切换“未违规人员绿框”。绿框仅用于查看整帧，不生成对象截图。
 
 `attributes.helmet` 与 `attributes.vest` 中 `true` 表示确认穿戴，`false` 表示确认缺失，`null` 表示该装备证据不足。只要有一项为 `false` 就判违规，否则按合规统计。绿框也可能出现在两项都为 `null` 的人员身上。其他帧不沿用人员框，读取新结论时应检查 `inspection.status`。
 

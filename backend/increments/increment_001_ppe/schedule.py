@@ -17,6 +17,10 @@ class SnapshotSession:
         self.step = self.window / self.expected
         self.review = settings.vestReview
         self.source_matches = False
+        # 任务运行层按输入源设置开关。每次调用只允许取走本帧真实推理的结果。
+        self.capture_enabled = False
+        self.capture_prediction = None
+        self.capture_error = None
         self.anchor = self.start = None
         self.last_snapshot = None
         self.inspection = None

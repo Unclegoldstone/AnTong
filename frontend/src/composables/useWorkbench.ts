@@ -1,5 +1,5 @@
 import { readBackendConnection, connectionStorageKey } from '../backendConnection'
-import { restoreServerTask, staleAnalysisFrame } from '../backgroundTasks'
+import { restoreServerTask, staleAnalysisFrame, updateTrainingCapture } from '../backgroundTasks'
 import { runAnalysisBatch } from '../batchAnalysis'
 import type { AnalysisActionResult } from '../batchAnalysis'
 import { serializeInputs } from '../inputPersistence'
@@ -202,13 +202,15 @@ export function useWorkbench() {
       if (disposed || epoch !== generation) return
       const running = new Set(items.map(item => item.id))
       for (const snapshot of items) {
-        if (!snapshot.background) continue
         const input = inputs.value.find(s => s.id === snapshot.input_id)
         if (!input) continue
         ensureTask(input)
         const task = tasks[input.id]!
         // A list requested before Stop must not revive an already stopped task.
-        if (task.taskId === snapshot.id && task.status === 'finished') continue
+        if (task.status === 'starting' || (task.taskId === snapshot.id && task.status === 'finished')) continue
+        // 暂停播放后写入队列仍在处理，借已有的任务轮询更新数量与存储告警。
+        if (task.taskId === snapshot.id) updateTrainingCapture(task, snapshot.training_capture)
+        if (!snapshot.background) continue
         const socket = sockets.get(input.id)
         if (task.taskId !== snapshot.id || !socket || socket.readyState === WebSocket.CLOSED) {
           restoreServerTask(task, input, snapshot)
@@ -220,13 +222,15 @@ export function useWorkbench() {
       for (const input of inputs.value) {
         const task = tasks[input.id]
         if (!task?.background || !task.taskId || !['running', 'stopping'].includes(task.status) || running.has(task.taskId)) continue
+        const requestedId = task.taskId
         try {
-          const snapshot = await api.result(baseUrl.value, task.taskId)
+          const snapshot = await api.result(baseUrl.value, requestedId)
           if (disposed || epoch !== generation) return
+          if (task.taskId !== snapshot.id || task.status === 'starting') continue
           restoreServerTask(task, input, snapshot)
           if (task.status !== 'running') { clearReconnect(input.id); sockets.get(input.id)?.close() }
         } catch (error) {
-          if (error instanceof ApiError && error.status === 404) missingBackendTask(task)
+          if (task.taskId === requestedId && task.status !== 'starting' && error instanceof ApiError && error.status === 404) missingBackendTask(task)
         }
       }
     } finally { synchronizingTasks = false }
@@ -316,11 +320,14 @@ export function useWorkbench() {
           const configuration = await api.inputConfiguration(baseUrl.value)
           for (const saved of configuration.inputs) {
             const { taskDraft, algorithmDrafts, display, ...content } = saved
-            const input: Source = { ...content }
+            const input: Source = { ...content, collectTrainingData: content.collectTrainingData === true }
             if (input.kind === 'file') {
               input.online = !!input.uploadedVideo
               if (input.uploadedVideo) input.url = api.videoContent(baseUrl.value, input.uploadedVideo.id)
-              files.value.push(input)
+              // 编辑已上传视频的采集开关时仍能找到原视频，且配置操作不会删掉上传 ID。
+              input.contentId ||= input.uploadedVideo?.id || input.id
+              files.value.push({ id: input.contentId, kind: 'file', name: input.name, location: input.location,
+                online: input.online, uploadedVideo: input.uploadedVideo, url: input.url })
             }
             inputs.value.push(input)
             ensureTask(input)
@@ -399,7 +406,7 @@ export function useWorkbench() {
     let sequence = Date.now()
     try { sequence = Number(localStorage.getItem('antong:source-sequence') || 0) + 1; localStorage.setItem('antong:source-sequence', String(sequence)) } catch { /* 存储不可用时用时间编号避免重复。 */ }
     while (inputs.value.some(input => input.recordingCode === `source_${String(sequence).padStart(3,'0')}`)) sequence++
-    const input: Source = { ...content, speaker: defaultSpeakerSettings(), recordingCode: `source_${String(sequence).padStart(3,'0')}`, recordViolations: true, id: `input-${crypto.randomUUID()}`, contentId: content.id,
+    const input: Source = { ...content, speaker: defaultSpeakerSettings(), recordingCode: `source_${String(sequence).padStart(3,'0')}`, recordViolations: true, collectTrainingData: false, id: `input-${crypto.randomUUID()}`, contentId: content.id,
       name: name.trim() || `输入源 ${inputs.value.length + 1}`, loop: false,
       incrementIds: [increments.value.find(m => m.available)?.id || ''].filter(Boolean) }
     inputs.value.push(input)
@@ -420,8 +427,10 @@ export function useWorkbench() {
       }
     }
     const incrementIds = input.incrementIds
-    delete input.file; delete input.url; delete input.size; delete input.deviceId; delete input.streamUrl; delete input.uploadedVideo
+    delete input.file; delete input.url; delete input.size; delete input.deviceId; delete input.streamUrl
+    if (contentChanged || content.kind !== 'file') delete input.uploadedVideo
     Object.assign(input, content, { id, contentId: content.id, name: name.trim() || input.name, loop: content.kind === 'file' && loop, incrementIds })
+    task.trainingCapture = undefined
     task.snapshots = {}
     task.frameImage = undefined; task.output = undefined; task.outputs = {}; task.detections = []; task.stats = emptyStats(); task.status = 'idle'; task.error = undefined; task.completionReason = undefined; task.cycleIndex = undefined; task.cycleFrames = undefined; task.startPosition = 0; task.resultMediaTime = undefined; task.hasSeek = false; task.mediaFrameIndex = undefined
     select(input)
@@ -578,6 +587,7 @@ export function useWorkbench() {
     task.cycleIndex = undefined
     task.cycleFrames = undefined
     task.violationRecords = 0; task.recordingError = null
+    task.trainingCapture = undefined
     task.speakerStatus = null
     task.alarmRecords = []
     task.playbackPaused = false
@@ -600,9 +610,9 @@ export function useWorkbench() {
         task.background = !s.deviceId
         task.streamConnected = false
         const submitted = await api.start(baseUrl.value, s, task.settings, algorithms, task.startPosition || 0)
-        task.taskId = submitted.id
         task.background = submitted.background ?? !s.deviceId
         if (submitted.task) restoreServerTask(task, s, submitted.task, true)
+        else { task.taskId = submitted.id; task.trainingCapture = undefined }
         if (submitted.task?.status === 'error') throw new Error(submitted.task.error || '任务启动失败')
         attachStream(s.id, task)
       }
@@ -687,6 +697,7 @@ export function useWorkbench() {
           if (packet.id && packet.id !== task.taskId) return
           const input = inputs.value.find(s => s.id === sourceId)
           if (packet.background && input && packet.settings) restoreServerTask(task, input, packet)
+          updateTrainingCapture(task, packet.training_capture)
           if (packet.alarm_records) task.alarmRecords = packet.alarm_records
           if (packet.outputs) task.outputs = Object.fromEntries(packet.outputs.map((o: import('../types').IncrementOutput) => [o.increment_id, o]))
           task.status = packet.type === 'error' ? 'error' : 'finished'
@@ -737,6 +748,7 @@ export function useWorkbench() {
         task.snapshots = refreshSnapshots(task.snapshots, data, imageUrl)
         task.violationRecords = data.violation_records || 0
         task.recordingError = data.recording_error || null
+        updateTrainingCapture(task, data.training_capture)
         task.speakerStatus = data.speaker_status || null
         task.frameImage = imageUrl
         task.seeking = false
@@ -858,6 +870,7 @@ export function useWorkbench() {
         try { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'stop' })) } catch { /* HTTP停止请求仍须发送。 */ }
         const result = await api.stop(baseUrl.value, task.taskId)
         if (!result.ok) throw new Error('后端未确认停止，请重试')
+        updateTrainingCapture(task, result.training_capture)
       }
       task.status = 'finished'
       task.reconnectAttempt = 0

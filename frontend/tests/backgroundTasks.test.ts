@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { restoreServerTask, staleAnalysisFrame, taskRecovery, taskStatusLabel } from '../src/backgroundTasks.ts'
+import { restoreServerTask, staleAnalysisFrame, taskRecovery, taskStatusLabel, updateTrainingCapture } from '../src/backgroundTasks.ts'
 import type { ServerTask } from '../src/backgroundTasks.ts'
 import { defaultDisplaySettings, normalizeSettings, emptyStats } from '../src/lib.ts'
 import { api, ApiError } from '../src/api.ts'
@@ -16,6 +16,26 @@ function fixture() {
     segment_index:1,segment_frames:120,segment_start_ms:0,cycle_index:1,cycle_frames:120,loop:false,violation_records:3}
   return {source,task,snapshot}
 }
+
+test('重连时恢复采集统计，旧帧不回退写入进度，切换任务清除前次结果', () => {
+  const {source,task,snapshot} = fixture()
+  const first = {enabled:true,stopped:false,saved:8,pending:2,dropped:0,bytes:800,error:null}
+  restoreServerTask(task,source,{...snapshot, training_capture:first})
+  assert.deepEqual(task.trainingCapture,first)
+  const drained = {...first,saved:10,pending:0,bytes:1000}
+  updateTrainingCapture(task,drained)
+  updateTrainingCapture(task,first)
+  assert.deepEqual(task.trainingCapture,drained)
+  const halted = {...drained,stopped:true,dropped:1,error:'可用空间不足'}
+  restoreServerTask(task,source,{...snapshot,training_capture:halted})
+  updateTrainingCapture(task,drained)
+  assert.equal(task.status,'running')
+  assert.deepEqual(task.trainingCapture,halted)
+  restoreServerTask(task,source,{...snapshot,status:'finished',training_capture:halted})
+  assert.equal(task.trainingCapture?.saved,10)
+  restoreServerTask(task,source,{...snapshot,id:'next'})
+  assert.equal(task.trainingCapture,undefined)
+})
 
 test('页面刷新后恢复后端已有任务及实际参数，沿用原任务ID', () => {
   const {source,task,snapshot} = fixture()

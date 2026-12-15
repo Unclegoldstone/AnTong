@@ -2,6 +2,7 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Cctv, Check, ChevronDown, CircleStop, Clock3, Expand, Eye, FileVideo, FolderOpen, Info, Layers3, Link2, LoaderCircle, MapPin, Maximize2, Pause, Play, Plus, RefreshCw, ScanEye, Search, Settings, Settings2, SlidersHorizontal, SquareDashed, Trash2, Unplug, Video, Volume2, VolumeX, X } from 'lucide-vue-next'
 import GlobalSettings from './components/GlobalSettings.vue'
+import TrainingCaptureStatus from './components/TrainingCaptureStatus.vue'
 import ViolationRecords from './components/ViolationRecords.vue'
 import InspectionHistory from './components/InspectionHistory.vue'
 import { openCameraPreview } from './cameraPreview'
@@ -83,6 +84,7 @@ const editorId = ref('')
 const editorName = ref('')
 const editorCode = ref('')
 const editorRecording = ref(true)
+const editorTraining = ref(false)
 const sourceEditorOpen = ref(false)
 const savingSource = ref(false)
 const violationRecords = ref<InstanceType<typeof ViolationRecords>>()
@@ -123,7 +125,15 @@ const editorContent = ref('')
 const editorCameraMode = ref<'url' | 'list'>('url')
 const editorStreamUrl = ref('')
 const editorLoop = ref(false)
-const editorAssets = computed(() => editorKind.value === 'file' ? files.value : cameras.value)
+const editorAssets = computed(() => {
+  if (editorKind.value === 'file') return files.value
+  // 页面重载后，编辑已保存的本机摄像头设置不应要求重新检测设备。
+  const input = inputs.value.find(s => s.id === editorId.value)
+  if (input?.deviceId && input.contentId && !cameras.value.some(c => c.id === input.contentId)) {
+    return [...cameras.value, { ...input, id: input.contentId }]
+  }
+  return cameras.value
+})
 function openSourceEditor(input?: Source, kind: 'file' | 'camera' = 'file') {
   editorCameraMode.value = input && !input.streamUrl ? 'list' : 'url'
   editorStreamUrl.value = input?.streamUrl || ''
@@ -132,6 +142,7 @@ function openSourceEditor(input?: Source, kind: 'file' | 'camera' = 'file') {
   editorId.value = input?.id || ''
   editorCode.value = input?.recordingCode || ''
   editorRecording.value = input?.recordViolations !== false
+  editorTraining.value = input?.collectTrainingData === true
   editorName.value = input?.name || `输入源 ${inputs.value.length + 1}`
   editorKind.value = input?.kind || kind
   editorContent.value = input?.contentId || (editorKind.value === 'camera' ? editorAssets.value[0]?.id || '' : '')
@@ -186,9 +197,14 @@ async function saveSource() {
   if (editorId.value) w.configureInput(editorId.value, editorName.value, content, editorLoop.value)
   else { const input = w.addInput(editorName.value, content); input.loop = content.kind === 'file' && editorLoop.value }
   const configured = editorId.value ? inputs.value.find(s => s.id === editorId.value) : source.value
-  if (configured) { if (editorCode.value) configured.recordingCode = editorCode.value; configured.recordViolations = editorRecording.value; }
-  // Keep the new source's ID so a failed save retries the same source.
-  if (configured) { editorId.value = configured.id; editorCode.value = configured.recordingCode || '' }
+  if (configured) {
+    if (editorCode.value) configured.recordingCode = editorCode.value
+    configured.recordViolations = editorRecording.value
+    configured.collectTrainingData = editorTraining.value
+    // Keep the new source's ID so a failed save retries the same source.
+    editorId.value = configured.id
+    editorCode.value = configured.recordingCode || ''
+  }
   savingSource.value = true
   try {
     if (await w.persistNow()) sourceDialog.value?.close()
@@ -575,6 +591,7 @@ function onMediaError() {
           </div>
           <p v-if="mode === 'api' && source?.incrementIds?.some(id=>['increment_001_ppe','increment_003_danger_area'].includes(id)) && source.recordViolations !== false" class="recording-status">自动保存已开启 · 违规证据 {{ current?.violationRecords || 0 }} 条</p>
           <p v-if="current?.recordingError" class="export-error" role="alert">{{current.recordingError}}</p>
+          <TrainingCaptureStatus v-if="mode === 'api' && source && current" :source="source" :task="current" />
           <p class="export-video-note">导出完整视频并保留原音轨。增量1按巡检设置分析。结果保存至 outputs，成功后替换同名文件。</p>
           <p><span class="status-dot" :class="reconnecting ? 'amber' : current?.status === 'running' ? 'green' : 'gray'"></span>{{ locked ? '运行期间配置已锁定，停止后可修改' : '设置仅应用于当前选中的输入源' }}</p></div></section>
 
@@ -684,6 +701,10 @@ function onMediaError() {
     <dialog ref="sourceDialog" class="modal source-config-modal" @close="sourceEditorOpen = false"><form @submit.prevent="saveSource"><div class="modal-heading"><h2>{{ editorId ? '编辑输入源' : '添加输入源' }}</h2><button type="button" class="icon-button" aria-label="关闭输入源设置" @click="sourceDialog?.close()"><X :size="18" /></button></div>
       <label class="modal-label" for="input-name">输入源名称</label><input id="input-name" v-model="editorName" maxlength="80" required />
       <label class="modal-label" for="source-code">源编号（保存目录）</label><input id="source-code" v-model="editorCode" maxlength="64" placeholder="留空自动生成，例如 source_001" /><label class="loop-option"><input v-model="editorRecording" type="checkbox" />自动保存增量1巡检和增量3违规记录</label><p class="modal-hint">增量1每次巡检保存统计，确认违规时另存图片。关闭后不保存巡检历史和违规证据。增量2暂不记录。OCR 读取完整画面顶部 20% 区域。</p>
+      <template v-if="mode === 'api'">
+        <label class="loop-option"><input id="collect-training-data" v-model="editorTraining" type="checkbox" aria-describedby="training-data-hint" />开启模型训练数据采集</label>
+        <p id="training-data-hint" class="modal-hint">保存增量 1 每张实际推理帧的完整原图和预测文件。原图包含 ROI 以外的画面，无检测框。无人或未发现违规时也保存。目录可在全局设置中修改。</p>
+      </template>
       <label class="modal-label" for="input-kind">输入类型</label><select id="input-kind" v-model="editorKind" @change="changeEditorKind"><option value="file">视频文件</option><option value="camera">摄像头</option></select>
       <template v-if="editorKind === 'camera'"><label class="modal-label">接入方式</label><select v-model="editorCameraMode"><option value="url">粘贴 RTSP URL 地址</option><option value="list">选择已配置或本机摄像头</option></select><template v-if="editorCameraMode === 'url'"><label class="modal-label" for="stream-url">RTSP URL 视频地址</label><input id="stream-url" v-model="editorStreamUrl" type="url" autocomplete="off" placeholder="rtsp://用户名:密码@录像机IP:554/Streaming/Channels/102" /><p class="modal-hint">填写包含设备IP、端口和通道路径的完整RTSP URL；需要认证时包含账号密码，特殊字符需URL编码。由后端通过TCP取流，保存后可预览并开始分析。</p></template><template v-else><label class="modal-label" for="input-content">选择摄像头</label><select id="input-content" v-model="editorContent"><option value="" disabled>请选择摄像头</option><option v-for="asset in editorAssets" :key="asset.id" :value="asset.id">{{asset.name}}</option></select><button type="button" class="text-button" :disabled="loading || mode !== 'api'" @click="refreshEditorCameras">刷新网络摄像头</button><button type="button" class="text-button" :disabled="detectingCamera || mode !== 'api'" @click="detectEditorCameras">{{detectingCamera ? '正在检测…' : '检测本机摄像头'}}</button><p v-if="cameraMessage" class="modal-hint" role="status">{{cameraMessage}}</p><p class="modal-hint">网络摄像头从后端配置加载；本机摄像头需单独检测。请先连接真实后端，再刷新网络摄像头。</p></template></template>
       <div v-if="editorKind === 'file'" class="editor-upload"><span>视频文件</span><div class="editor-file-picker"><button type="button" class="secondary-button" @click="chooseEditorVideo">选择文件</button><span class="editor-file-name" aria-live="polite">{{ editorFileName || '未选择文件' }}</span></div><input ref="editorFileInput" hidden tabindex="-1" type="file" accept="video/*,.mkv,.avi,.mov" aria-label="导入输入源视频" @change="importEditorFile" /></div>

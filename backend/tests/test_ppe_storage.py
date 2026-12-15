@@ -41,9 +41,10 @@ class PPEStorageTests(unittest.TestCase):
         self.store = ViolationStore(root.name, self.reader)
         self.frame = np.full((80, 120, 3), 80, np.uint8)
         self.task = task()
+        self.archive = self.store.root / 'camera_001' / SAVED[:10] / 'inspections' / 'history.jsonl'
 
-    def store_sample(self, sample):
-        return self.store.save(self.task, self.frame, [sample], sample.timestamp_ms, SAVED)
+    def store_sample(self, sample, saved_at=SAVED):
+        return self.store.save(self.task, self.frame, [sample], sample.timestamp_ms, saved_at)
 
     def test_only_terminal_windows_are_persisted_and_incomplete_discards_cached_values(self):
         for state in ('waiting', 'collecting', 'snapshot'):
@@ -52,7 +53,11 @@ class PPEStorageTests(unittest.TestCase):
         self.assertEqual(self.store_sample(inspection(60000, 'incomplete', True)), [])
         self.reader.read.assert_not_called()
         self.assertEqual(self.store.query()['total'], 0)
-        self.assertEqual(len(list(self.store.root.rglob('*.json'))), 2)
+        self.assertFalse(list(self.store.root.rglob('*.json')))
+        self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+        rows = [json.loads(line) for line in self.archive.read_bytes().splitlines()]
+        self.assertEqual([row['inspection']['status'] for row in rows], ['completed', 'incomplete'])
+        self.assertIsNone(rows[1]['statistics'])
         self.assertFalse(list(self.store.root.rglob('*.jpg')))
         result = self.store.inspections()
         self.assertEqual(result['totals'], dict(completed=1, incomplete=1, violating_inspections=0,
@@ -61,19 +66,61 @@ class PPEStorageTests(unittest.TestCase):
         self.assertIsNone(skipped['statistics'])
         self.assertIsNone(skipped['violation_id'])
 
+    def test_daily_history_is_partitioned_by_source_and_save_date_without_duplicates(self):
+        for start in (0, 60000, 120000, 60000):
+            self.store_sample(inspection(start))
+        self.store_sample(inspection(180000), '2026-10-23T00:00:00+08:00')
+        self.task.request.source_code = 'camera_002'
+        self.task.id = 'other-task'
+        self.store_sample(inspection())
+        files = {path.relative_to(self.store.root).as_posix(): len(path.read_bytes().splitlines())
+                 for path in self.store.root.rglob('*.jsonl')}
+        self.assertEqual(files, {
+            'camera_001/2026-10-22/inspections/history.jsonl': 3,
+            'camera_001/2026-10-23/inspections/history.jsonl': 1,
+            'camera_002/2026-10-22/inspections/history.jsonl': 1,
+        })
+        self.assertFalse(list(self.store.root.rglob('*.json')))
+        before = self.store.inspections()
+        self.assertEqual(before['total'], 5)
+        self.store.db.unlink()
+        fresh = ViolationStore(self.store.root, self.reader)
+        self.assertEqual(fresh.inspections(), before)
+        self.assertEqual(fresh.inspections(source='camera_001', date=SAVED[:10])['total'], 3)
+
+    def test_history_rebuild_skips_bad_lines_and_recovers_after_a_partial_write(self):
+        self.store_sample(inspection())
+        first_line = self.archive.read_bytes()
+        with self.archive.open('ab') as stream:
+            stream.write(first_line + b'\ninvalid\n{}\n{"source_name":"\xe5\x85')
+        self.store_sample(inspection(60000, 'incomplete'))
+        before = self.store.inspections()
+        self.assertEqual(before['total'], 2)
+        self.store.db.unlink()
+        fresh = ViolationStore(self.store.root, self.reader)
+        self.assertEqual(fresh.inspections(), before)
+
     def test_evidence_matches_people_survives_rebuild_and_preserves_original(self):
         self.store_sample(inspection())
         sample = inspection(60000, violations=True)
         sample.annotations.insert(0, Annotation(id='green', class_name='compliant_attire',
             label='', level='normal', confidence=.9, coordinates=(.1,.2,.4,.8)))
+        sample.annotations.insert(2, Annotation(id='second', class_name='compliant_attire',
+            label='', level='normal', confidence=0, coordinates=(.8,.2,1.,.8),
+            attributes={'helmet':None,'vest':None}))
         rid, = self.store_sample(sample)
-        self.assertEqual(len(sample.annotations), 3)
-        self.assertEqual([box['id'] for box in self.store.get(rid)[0]['output']['annotations']], ['a0','a1'])
+        self.assertEqual(len(sample.annotations), 4)
+        record, path = self.store.get(rid)
+        expected = [[.1,.2,.4,.8], [.8,.2,1.,.8]]
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['non_violation_boxes'], expected)
+        self.assertEqual([box['id'] for box in saved['output']['annotations']], ['a0','a1'])
+        self.assertEqual(record, saved)
         self.assertEqual(self.store_sample(sample), [])
         self.reader.read.assert_called_once()
         self.assertEqual(len(list(self.store.root.rglob('*.jpg'))), 4)
+        self.assertEqual(len(self.archive.read_bytes().splitlines()), 1)
         self.assertTrue((self.frame == 80).all())
-        record, _ = self.store.get(rid)
         self.assertEqual(record['inspection_summary']['violation_id'], rid)
         self.assertEqual(record['inspection_summary']['date'], SAVED[:10])
         self.assertEqual(record['date'], '2026-10-20')  # 文件名仍按画面 OCR。
@@ -88,15 +135,18 @@ class PPEStorageTests(unittest.TestCase):
         self.store.db.unlink()
         fresh = ViolationStore(self.store.root, self.reader)
         self.assertEqual(fresh.query()['total'], 1)
+        self.assertEqual(fresh.query()['items'][0]['non_violation_boxes'], expected)
         self.assertEqual(fresh.inspections(), before)
         self.assertEqual(fresh.inspections()['totals'], dict(completed=2, incomplete=0, violating_inspections=1,
             total_people=6, compliant=4, improper_attire=2, no_helmet=2, no_vest=1, both_missing=1))
 
     def test_legacy_counts_merge_in_existing_index_and_after_json_rebuild(self):
         rid, = self.store_sample(inspection(violations=True))
-        self.store_sample(inspection(60000))
-        self.store_sample(inspection(120000, 'incomplete'))
         # Recreate both original 4.1 formats, including a stale count on an interrupted window.
+        self.archive.parent.mkdir(parents=True, exist_ok=True)
+        for sample in (inspection(60000), inspection(120000, 'incomplete')):
+            summary = self.store._inspection(self.task, sample, 'camera_001', sample.timestamp_ms, SAVED)
+            self.store.atomic_json(self.archive.with_name(summary['id'] + '.json'), summary)
         originals = {}
         for path in self.store.root.rglob('*.json'):
             item = json.loads(path.read_text(encoding='utf-8'))

@@ -8,6 +8,7 @@ import yaml
 
 from common.schemas import Annotation, IncrementOutput, Metric, Settings
 from common.roi import crop_roi, map_annotations
+from .capture import PredictionTrace
 from .inspection import Observation
 from .schedule import SnapshotSession
 from .visibility import blocked_slots
@@ -121,7 +122,7 @@ class PPEDetector:
         self._person_model, self._model = person, ppe
         self.load_count += 1
 
-    def _review_vests(self, frame, people, blocked, evidence):
+    def _review_vests(self, frame, people, blocked, evidence, trace=None):
         from .vest_review import VestReview, torso
         indices = [i for i, slots in enumerate(blocked) if 'vest' not in slots]
         if not indices:
@@ -133,6 +134,9 @@ class PPEDetector:
             batch = indices[start:start+size]
             margins = self._vest.scores([torso(frame, people[i])[0] for i in batch])
             for i, margin in zip(batch, margins, strict=True):
+                if trace is not None:
+                    trace.vest_scores[i] = margin
+                    trace.vest_threshold = self._vest.threshold
                 votes = evidence[i]['vest']
                 if not math.isfinite(margin):
                     blocked[i].add('vest')
@@ -143,12 +147,14 @@ class PPEDetector:
                 elif False in votes and margin > self.config['vest_negative_margin']:
                     blocked[i].add('vest')
 
-    def _observe(self, frame, config, threshold, review):
+    def _observe(self, frame, config, threshold, review, trace=None):
         self._load()
         options = dict(device=self.device, save=False, verbose=False)
         result = self._person_model.predict(frame, classes=self.person_classes, conf=config['person_confidence'],
                                             imgsz=config['person_image_size'], **options)[0]
         people = result.boxes.xyxy.cpu().tolist()
+        if trace is not None:
+            trace.person_boxes = result.boxes
         evidence = [{'helmet': {}, 'vest': {}} for _ in people]
         blocked, metadata = [], []
         height, width = frame.shape[:2]
@@ -158,6 +164,8 @@ class PPEDetector:
                 blocked.append({'helmet', 'vest'})
                 continue
             slots = blocked_slots(people, i, config['max_part_overlap'])
+            if trace is not None:
+                trace.occluded[i] = sorted(slots)
             blocked.append(slots)
             if len(slots) < 2:
                 metadata.append((i, *expanded_crop(box, frame.shape, config['padding'])))
@@ -175,12 +183,15 @@ class PPEDetector:
                         continue
                     slot, state = PPE[name]
                     coords = [box[0]+dx, box[1]+dy, box[2]+dx, box[3]+dy]
-                    if slot in blocked[i] or owner_of(coords, people, slot) != i:
+                    eligible = slot not in blocked[i] and owner_of(coords, people, slot) == i
+                    if trace is not None:
+                        trace.candidates.append((i, coords, name, slot, state, conf, eligible))
+                    if not eligible:
                         continue
                     votes = evidence[i][slot]
                     votes[state] = max(votes.get(state, 0.), float(conf))
         if review:
-            self._review_vests(frame, people, blocked, evidence)
+            self._review_vests(frame, people, blocked, evidence, trace)
         observations = []
         for box, seen, slots in zip(people, evidence, blocked):
             slots.update(slot for slot, votes in seen.items() if len(votes) > 1)
@@ -194,15 +205,30 @@ class PPEDetector:
             raise ValueError('输入必须是BGR图像')
         session = session or self.create_session()
         with session.lock:
+            session.capture_prediction = session.capture_error = None
             sample, status = session.advance(frame_id, timestamp_ms)
             metadata = dict(task_id=task_id, camera_id=camera_id, increment_id=INCREMENT_ID,
                             frame_id=frame_id, timestamp_ms=timestamp_ms, inspection=session.progress(status))
             if sample:
                 cropped, bounds = crop_roi(frame, roi)
                 review = session.review == 'review' or (session.review == 'auto' and session.source_matches)
+                trace = PredictionTrace() if session.capture_enabled else None
                 with self._lock:
-                    observations = self._observe(cropped, session.config, threshold, review)
+                    observations = self._observe(cropped, session.config, threshold, review, trace)
                 decisions = session.inspection.update(timestamp_ms, observations)
+                if trace is not None:
+                    progress = dict(metadata['inspection'], slot=session.slot, window_ms=session.window,
+                                    step_ms=session.step, window_start_ms=float(session.start),
+                                    next_ms=float(session.start + session.period))
+                    prediction = dict(width=int(frame.shape[1]), height=int(frame.shape[0]),
+                                      roi_px=list(map(int, bounds)), inspection=progress)
+                    try:
+                        prediction.update(trace.prediction(session, self, threshold, review, observations, decisions, bounds))
+                    except Exception as exc:
+                        # 仍可留存原图。null 区别于模型实际返回无人时的空列表。
+                        session.capture_error = f'模型预标注生成失败（{type(exc).__name__}），请手动标注该帧'
+                        prediction.update(people=None, prediction_error=session.capture_error)
+                    session.capture_prediction = prediction
                 if session.done:
                     session.inspection = None
                 if status == 'completed':
@@ -219,4 +245,5 @@ class PPEDetector:
         with session.lock:
             session.closed = True
             session.inspection = session.last_snapshot = None
+            session.capture_prediction = session.capture_error = None
             return {}

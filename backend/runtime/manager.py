@@ -14,6 +14,7 @@ from uuid import uuid4
 import cv2
 from common.config import DATA, ROOT
 from runtime.configuration import ConfigurationStore
+from runtime.training_capture import TrainingCapture
 from runtime.violation_store import ViolationStore
 from runtime.speakers import speakers
 from common.schemas import IncrementOutput, TaskRequest
@@ -67,6 +68,8 @@ class Task:
         self.model_versions = {}
         self.violation_records = 0
         self.recording_error = None
+        self.training_capture = None
+        self.prediction_warning = None
         self.speaker_status = None
         self.speaker_service = None
         self.cap = None
@@ -115,10 +118,22 @@ class Task:
                 pass
         return self.speaker_status
 
+    def capture_active(self):
+        return (self.training_capture is not None and not self.force_snapshot
+                and not self.training_capture.stopped)
+
+    def capture_snapshot(self):
+        if self.training_capture is None:
+            return dict(enabled=False, stopped=False, saved=0, pending=0, dropped=0, bytes=0, error=None)
+        state = self.training_capture.snapshot()
+        state['error'] = state['error'] or self.prediction_warning
+        return state
+
     def snapshot(self):
         with self.lock:
             return {"id": self.id, "status": self.status, "elapsed": round(time.monotonic() - self.started, 2),
                     "violation_records":self.violation_records, "recording_error":self.recording_error,
+                    "training_capture": self.capture_snapshot(),
                     "speaker_status": self.speaker_snapshot(),
                     "processed_frames": self.frames, "total_frames": self.metadata["frames"],
                     "duration_s": self.metadata["duration_s"], "last_output": self.last, "outputs": list(self.outputs.values()),
@@ -149,10 +164,11 @@ class TaskManager:
         self.lock = threading.RLock()
         self.registry = registry or default_registry()
         self.speakers = speaker_service if speaker_service is not None else speakers
-        default_evidence = ROOT.parent / 'outputs' / 'bads' if self.data.resolve()==DATA.resolve() else self.data / 'bads'
+        outputs = ROOT.parent / 'outputs' if self.data.resolve() == DATA.resolve() else self.data
         self.configuration = ConfigurationStore(self.data)
-        saved_directory = self.configuration.read('settings.json', {'version': 1}).get('evidence_directory')
-        self.evidence = ViolationStore(evidence_root or saved_directory or default_evidence,ocr)
+        saved = self.configuration.read('settings.json', {'version': 1})
+        self.evidence = ViolationStore(evidence_root or saved.get('evidence_directory') or outputs / 'bads', ocr)
+        self.dataset_root = Path(saved.get('dataset_directory') or outputs / 'datasets').absolute()
 
     def model(self):
         return self.registry.get("increment_001_ppe").model()
@@ -203,6 +219,9 @@ class TaskManager:
             active = [t for t in self.tasks.values() if t.status == "running"]
             if len(active) >= 4:
                 raise ValueError("本机最多允许 4 个同时运行的任务，请先停止其他任务")
+            if purpose == 'analysis' and request.collect_training_data and 'increment_001_ppe' in task.model_versions:
+                code = request.source_code or request.input_id or request.source_id
+                task.training_capture = TrainingCapture(self.dataset_root, task.id if '://' in code else code, task.id)
             self.tasks[task.id] = task
         return task
 
@@ -350,6 +369,9 @@ class TaskManager:
         with task.processing_lock, task.lock:
             if task.status != "running":
                 return
+            if task.training_capture is not None:
+                # 只有任务结束才排空写入队列，重连、跳转及循环均保留本任务的计数。
+                task.training_capture.close()
             try:
                 self.archive_segment(task, reason)
             except Exception:
@@ -682,11 +704,44 @@ class TaskManager:
         return {f'{kind}_alarm_events': count for kind, count in task.alarm_counts.items()
                 if kind in ('fire', 'smoke') or task.request.source_type == 'camera'}
 
-    def analyze_frame(self, task, frame, timestamp, media_ms=None):
+    @staticmethod
+    def _capture_sample(task, frame, timestamp, media_timestamp, media_index, occurred_at):
+        # output.sampled 只表示本轮完成。此处按实际进入增量 1 模型的每一帧保存。
+        session = task.sessions.get('increment_001_ppe')
+        prediction = getattr(session, 'capture_prediction', None)
+        if prediction is None:
+            return
+        session.capture_prediction = None
+        if session.capture_error:
+            task.prediction_warning = session.capture_error
+        request = task.request
+        # 只收集标注所需字段，不序列化任务请求、摄像头地址或认证信息。
+        prediction.update(
+            captured_at=occurred_at, source_type=request.source_type,
+            source_name=request.source_name if '://' not in request.source_name else '',
+            input_id=request.input_id if '://' not in (request.input_id or '') else None,
+            increment_id='increment_001_ppe', model_version=task.model_versions['increment_001_ppe'],
+            frame_id=task.frames, cycle_index=task.cycle_index, segment_index=task.segment_index,
+            timestamp_ms=timestamp, media_timestamp_ms=media_timestamp, media_frame_index=media_index,
+            annotation_status='unverified', box_format='xyxy_pixels_full_image',
+        )
+        if request.source_type == 'file':
+            prediction['video_id'] = request.source_id
+            prediction['source_file'] = Path(task.metadata.get('name') or '').name
+        task.training_capture.submit(frame, prediction)
+
+    def analyze_frame(self, task, frame, timestamp, media_ms=None, media_index=None):
         # 摄像头记录该帧开始分析时的实际日期时间，避免推理耗时平移告警时间。
         occurred_at = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="milliseconds")
         results = self.registry.analyze(task, frame, timestamp)
         media_timestamp = timestamp if media_ms is None else media_ms
+        if task.capture_active():
+            try:
+                self._capture_sample(task, frame, timestamp, media_timestamp, media_index, occurred_at)
+            except Exception as exc:
+                # 采集故障不能让任务重试同一帧或丢失巡检结果。
+                task.training_capture.abort_submission()
+                logger.warning('Task %s could not enqueue training data (%s)', task.id, type(exc).__name__)
         self.record_alarms(task, results, media_timestamp, occurred_at)
         for output in results:
             output.cycle_index = task.cycle_index
@@ -730,7 +785,7 @@ class TaskManager:
             raise ValueError("视频帧编码失败")
         encoded = base64.b64encode(jpeg).decode("ascii")
         start = time.perf_counter()
-        results = self.analyze_frame(task, frame, timestamp, media_ms)
+        results = self.analyze_frame(task, frame, timestamp, media_ms, media_index)
         media_timestamp = timestamp if media_ms is None else media_ms
         inference_ms = round((time.perf_counter() - start) * 1000, 2)
         if task.stop.is_set():
@@ -755,6 +810,7 @@ class TaskManager:
                       "processed_frames": task.frames, "total_frames": task.metadata["frames"],
                       "duration_s": task.metadata["duration_s"], "source_fps": task.metadata["fps"],
                       "violation_records":task.violation_records, "recording_error":task.recording_error,
+                      "training_capture": task.capture_snapshot(),
                       "speaker_status": task.speaker_snapshot(),
                       "processing_ms": inference_ms, "updated_at": datetime.now(timezone.utc).isoformat(),
                       "output": task.last, "outputs": list(task.outputs.values()), "image_mime": "image/jpeg",

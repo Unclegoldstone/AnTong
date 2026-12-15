@@ -74,6 +74,7 @@ export const api = {
       body: JSON.stringify({ stream_url: source.streamUrl || undefined, source_id: sourceId, input_id: source.id, source_type: source.kind,
         speaker: { ...defaultSpeakerSettings(source.speaker), enabled: false }, // 暂停播报，忽略旧输入源的启用状态。
         source_code: source.recordingCode, source_name: source.name, record_violations: source.recordViolations !== false, ocr_roi: source.ocrRoi || [0,0,1,.2],
+        collect_training_data: source.collectTrainingData === true && algorithms.some(s => s.incrementId === 'increment_001_ppe'),
         input_roi: source.roi || null, loop: source.kind === 'file' && !!source.loop, start_position_ms: source.kind === 'file' ? startPosition * 1000 : 0, ...taskSettings(settings, algorithms) }),
     })
   },
@@ -85,7 +86,7 @@ export const api = {
     })
   },
   exportStatus: (base: string, id: string) => request<VideoExportJob>(base, `/api/v1/exports/${encodeURIComponent(id)}`),
-  stop: (base: string, id: string) => request<{ ok: boolean }>(base, `/api/v1/tasks/${encodeURIComponent(id)}/stop`, { method: 'POST' }, 120000),
+  stop: (base: string, id: string) => request<{ ok: boolean } & Pick<ServerTask, 'training_capture'>>(base, `/api/v1/tasks/${encodeURIComponent(id)}/stop`, { method: 'POST' }, 120000),
   result: (base: string, id: string) => request<ServerTask>(base, `/api/v1/tasks/${encodeURIComponent(id)}/result`),
   streamUrl(base: string, id: string) {
     const url = new URL(base.replace(/\/$/, '') + `/api/v1/tasks/${encodeURIComponent(id)}/stream`)

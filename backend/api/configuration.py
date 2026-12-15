@@ -12,6 +12,7 @@ router = APIRouter(prefix='/api/v1/configuration', tags=['全局设置与输入�
 
 class GlobalSettings(BaseModel):
     evidence_directory: str = Field(min_length=1, max_length=2048)
+    dataset_directory: str | None = Field(default=None, min_length=1, max_length=2048)
 
 
 class InputConfiguration(BaseModel):
@@ -26,6 +27,7 @@ class InputConfiguration(BaseModel):
     deviceId: str | None = None
     recordingCode: str | None = None
     recordViolations: bool = True
+    collectTrainingData: bool = Field(default=False, strict=True)
     roi: tuple[float, float, float, float] | None = None
     ocrRoi: tuple[float, float, float, float] | None = None
     loop: bool = False
@@ -68,28 +70,41 @@ class InputsConfiguration(BaseModel):
 
 @router.get('/settings')
 def settings():
-    return {'evidence_directory': str(manager.evidence.root)}
+    with manager.lock:
+        return {'evidence_directory': str(manager.evidence.root), 'dataset_directory': str(manager.dataset_root)}
+
+
+def _check_writable(path):
+    path.mkdir(parents=True, exist_ok=True)
+    probe = path / ('.antong-write-test-' + uuid4().hex)
+    with probe.open('xb') as file:
+        file.write(b'ok')
+    probe.unlink()
 
 
 @router.put('/settings')
 def save_settings(value: GlobalSettings):
-    path = Path(value.evidence_directory.strip()).expanduser()
-    if not path.is_absolute():
-        raise HTTPException(400, '请填写后端主机上的绝对路径')
     with manager.lock:
         if any(task.status == 'running' for task in manager.tasks.values()):
             raise HTTPException(409, '请先停止所有分析任务，再修改保存目录')
         try:
-            path.mkdir(parents=True, exist_ok=True)
-            probe = path / ('.antong-write-test-' + uuid4().hex)
-            try:
-                probe.write_text('ok', encoding='utf-8')
-            finally:
-                probe.unlink(missing_ok=True)
-            replacement = ViolationStore(path, manager.evidence.ocr)
-            manager.configuration.write('settings.json', {'evidence_directory': str(replacement.root)})
+            path = Path(value.evidence_directory.strip()).expanduser()
+            dataset = (Path(value.dataset_directory.strip()).expanduser()
+                       if value.dataset_directory is not None else manager.dataset_root)
+            if not path.is_absolute() or not dataset.is_absolute():
+                raise HTTPException(400, '请填写后端主机上的绝对路径')
+            path, dataset = path.resolve(), dataset.resolve()
+            if dataset == path:
+                raise HTTPException(400, '请为训练数据和违规记录选择不同目录')
+            _check_writable(path)
+            if value.dataset_directory is not None:
+                _check_writable(dataset)
+            replacement = manager.evidence if path == manager.evidence.root else ViolationStore(path, manager.evidence.ocr)
+            manager.configuration.write('settings.json', {
+                'evidence_directory': str(replacement.root), 'dataset_directory': str(dataset)})
             manager.evidence = replacement
-        except (OSError, ValueError, sqlite3.Error):
+            manager.dataset_root = dataset
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
             raise HTTPException(400, '保存失败，请检查目录路径及后端进程的读写权限')
     return settings()
 
