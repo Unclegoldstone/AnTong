@@ -30,7 +30,12 @@ class Annotation(BaseModel):
 class AlarmRecord(BaseModel):
     """单次类别确认记录；时间轴与来源信息由运行层补齐。"""
     id: str
-    kind: Literal["fire", "smoke", "intrusion"]
+    kind: Literal["fire", "smoke", "intrusion", "overspeed"]
+    section_speed_kmh: float | None = None
+    speed_limit_kmh: float | None = None
+    excess_kmh: float | None = None
+    section_distance_m: float | None = None
+    section_time_s: float | None = None
     region_id: int | None = None
     region_name: str | None = None
     target_id: str | None = None
@@ -141,6 +146,28 @@ class DangerAreaSettings(BaseModel):
     cooldown: float = Field(default=3., ge=0, le=3600)
 
 
+class VehicleSpeedSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    points: list[tuple[float, float]] = Field(default_factory=list, max_length=4)
+    length: float = Field(default=42, gt=0, le=10000)
+    width: float = Field(default=10, gt=0, le=1000)
+    maxSpeed: float = Field(default=30, gt=0, le=500, multiple_of=.01)
+
+    @model_validator(mode="after")
+    def validate_points(self):
+        p = self.points
+        if not p:
+            return self  # 允许暂存未标定的输入源，启动前另行检查。
+        if len(p) != 4 or any(not 0 <= v <= 1 for point in p for v in point):
+            raise ValueError("测速区需要画面内的四个顶点")
+        for i, (x, y) in enumerate(p):
+            a, b = p[i-1]
+            c, d = p[(i+1) % 4]
+            if (x-a)*(d-y) - (y-b)*(c-x) >= -1e-6:
+                raise ValueError("请按近左、近右、远右、远左顺序标定凸四边形")
+        return self
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     incrementId: str = Field(min_length=1, max_length=80)
@@ -153,6 +180,7 @@ class Settings(BaseModel):
     sampleFps: int = Field(default=25, ge=1, le=25)
     duration: float = Field(default=0, ge=0, le=60)
     roi: tuple[float, float, float, float] | None = None
+    vehicleSpeed: VehicleSpeedSettings = Field(default_factory=VehicleSpeedSettings)
     dangerArea: DangerAreaSettings = Field(default_factory=DangerAreaSettings)
     fireSmoke: FireSmokeSettings = Field(default_factory=FireSmokeSettings)
     personConfidence: float = Field(default=.6, ge=.01, le=.99)
@@ -161,6 +189,8 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def validate_roi(self):
+        if self.incrementId == "increment_004_vehicle_speed" and "threshold" not in self.model_fields_set:
+            self.threshold = .1
         if self.inspectionWindow > self.inspectionInterval:
             raise ValueError("巡检周期不能小于采样窗口")
         if self.inspectionSamples > self.inspectionWindow * 15:

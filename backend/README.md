@@ -85,7 +85,7 @@ POST tasks 使用 source_type=camera、source_id=local-<deviceId>。连接原 st
 
 ## 多输入源 / 1.2.0
 
-A 栏支持独立输入源实例的添加、编辑、删除与内容绑定，同一资源可用于不同输入源。视频支持循环分析，每轮重置各增量会话及采样缓存。后端统一注册增量服务并共享模型。多增量同帧结果收齐后显示。已接入增量 1、增量 2 和增量 3。协议、限制与双路验收见项目根目录 `docs/multi-input-services.md`。该节替代上文旧版仅以设备/文件作为列表项的操作描述。
+A 栏支持独立输入源实例的添加、编辑、删除与内容绑定，同一资源可用于不同输入源。视频支持循环分析，每轮重置各增量会话及采样缓存。后端统一注册增量服务并共享模型。多增量同帧结果收齐后显示。已接入增量 1 至 4。协议、限制与双路验收见项目根目录 `docs/multi-input-services.md`。该节替代上文旧版仅以设备/文件作为列表项的操作描述。
 
 ## 视频推理位置控制（2026-10-21）
 
@@ -99,9 +99,26 @@ A 栏支持独立输入源实例的添加、编辑、删除与内容绑定，同
 
 点击 C 栏导出按钮，将所选本地录像从头到尾按原帧序列写入视频。导出应用已选增量、模型参数、ROI 和标记开关，保留原音轨。增量 1 沿用巡检节奏，仅在巡检完成帧按标记设置绘制合规绿框和违规红框。导出使用独立会话，不新增巡检历史或违规记录。成功后替换项目根目录 `outputs/` 下的同名文件。接口为 `POST /api/v1/exports` 和 `GET /api/v1/exports/{id}`。
 
+## 增量 4 车辆区间测速
+
+增量 ID 为 `increment_004_vehicle_speed`。使用 `increments/increment_001_ppe/weights/yolo11s.pt` 的 COCO 车辆类别，推理边长 1280，独立 ByteTrack 会话。配置中的 `vehicleSpeed.points` 为相对全帧的归一化坐标，按近左、近右、远右、远左排列。示例为同机位录像的设置。
+
+```json
+{
+  "incrementId": "increment_004_vehicle_speed",
+  "threshold": 0.1,
+  "vehicleSpeed": {
+    "length": 42, "width": 10, "maxSpeed": 30,
+    "points": [[0.16145833, 0.79537037], [0.83125, 0.55092593], [0.22395833, 0.22314815], [0.08229167, 0.25370370]]
+  }
+}
+```
+
+分析任务启用 `record_violations=true` 时，超速照片和 JSON 默认写入 `outputs/bads/<源编号>/<证据日期>/increment_004_vehicle_speed/`。按 `category=overspeed` 查询。记录的帧号和视频时间对应抓拍帧，内嵌告警的时间对应确认帧。告警包含 `section_speed_kmh`、`speed_limit_kmh`、`excess_kmh`、`section_distance_m`、`section_time_s`。关闭保存仍可实时查看告警。导出视频不重复保存照片。
+
 ## 增量 1 巡检历史与违规记录
 
-页面默认勾选“自动保存增量1巡检和增量3违规记录”。直接创建任务时传 `record_violations=true`，建议同时提供 `source_code` 和 `source_name`。关闭该开关后，增量 1 不写入巡检历史和违规证据。导出视频和单图预览也不留档。
+页面默认开启增量 1 巡检、增量 3 入侵及增量 4 超速记录的自动保存。直接创建任务时传 `record_violations=true`，建议同时提供 `source_code` 和 `source_name`。关闭该开关后，增量 1 不写入巡检历史和违规证据。导出视频和单图预览也不留档。
 
 默认目录为项目根目录 `outputs/bads/`，可通过全局设置更改。无违规和未完成的巡检按输入源和系统保存日期合并到 `源编号/保存日期/inspections/history.jsonl`，每轮追加一行。重建索引时也会读取旧的单条巡检 JSON。有违规时，每轮向 `源编号/证据日期/increment_001_ppe/` 写入一套末帧原图、标注全景、各违规人员裁剪图及含 `inspection_summary` 的 JSON。违规图片优先使用 RapidOCR 识别的画面时间。无法识别时录像归入 `unknown_date` 并保留视频时间位置，摄像头使用系统时间。
 

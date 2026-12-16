@@ -6,6 +6,7 @@ from importlib.util import find_spec
 from common.roi import crop_roi, map_annotations
 from increments.increment_002_fire_smoke.inference import FireSmokeDetector, ROOT as FIRE_ROOT
 from increments.increment_001_ppe.inference import PPEDetector, SnapshotSession
+from increments.increment_004_vehicle_speed.inference import VehicleSpeedDetector, WEIGHTS, INCREMENT_ID as SPEED
 from increments.increment_003_danger_area.inference import DangerAreaDetector, ROOT as DANGER_ROOT
 
 
@@ -24,7 +25,7 @@ class IncrementService:
             return self._model
 
     def infer(self, frame, settings, session, **metadata):
-        if settings.incrementId == 'increment_003_danger_area':
+        if settings.incrementId in ('increment_003_danger_area', SPEED):
             return self.model().infer(frame, threshold=settings.threshold, session=session, **metadata)
         if isinstance(session, SnapshotSession):
             # 跳过非采样帧的 ROI 复制。采样时由 PPE 流水线自行裁剪并回映射。
@@ -67,6 +68,11 @@ class ServiceRegistry:
                     sources = (task.request.source_name, task.request.source_code, task.request.source_id,
                                task.request.input_id, task.metadata.get('name'))
                     session.source_matches = any(Path(str(s)).stem.casefold() == 'za_3' for s in sources if s)
+                if config.incrementId == SPEED:
+                    session.record = task.request.record_violations and not task.force_snapshot
+                    if task.request.source_type == 'file':
+                        # 文件播放上限只影响播放节奏，估速窗口使用素材自身的帧率。
+                        session.fps = task.metadata.get('fps') or session.fps
                 task.sessions[config.incrementId] = session
             session = task.sessions[config.incrementId]
             if isinstance(session, SnapshotSession):
@@ -120,4 +126,10 @@ def default_registry():
         'description': 'YOLO11m/YOLOv8n + ByteTrack，脚下点进入多边形危险区并持续确认后报警。',
         'requiresRegion': True, 'supportsEvents': True, 'streamProtocol': 'frame_ack_v1',
     }, DangerAreaDetector, lambda: all((DANGER_ROOT / 'weights' / name).is_file() for name in ('yolo11m.pt','yolov8n.pt')) and find_spec('ultralytics') is not None))
+    registry.register(IncrementService({
+        'id': SPEED, 'name': '增量4 · 车辆区间测速', 'version': '1.0.0',
+        'category': '车辆跟踪与超速检测', 'metricLabel': '累计超速车辆',
+        'description': '双向跟踪车辆。完整通过两条计时线后按区间均速判断超速，每次超速留存一张区间内抓拍。',
+        'requiresRegion': True, 'supportsEvents': True, 'streamProtocol': 'frame_ack_v1',
+    }, VehicleSpeedDetector, lambda: WEIGHTS.is_file() and find_spec('ultralytics') is not None))
     return registry

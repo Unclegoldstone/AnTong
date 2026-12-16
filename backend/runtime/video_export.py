@@ -70,7 +70,7 @@ class AnnotationRenderer:
             polygon = annotation.type == 'polygon' and annotation.points
             if polygon:
                 points = [(round(x*(width-1)), round(y*(height-1))) for x,y in annotation.points]
-                if self.visible(annotation.class_name, 'fills'):
+                if len(points) > 2 and self.visible(annotation.class_name, 'fills'):
                     rgb = tuple(int(color[i:i+2],16) for i in (1,3,5))
                     draw.polygon(points, fill=(*rgb,31))
                 if self.visible(annotation.class_name, 'boxes'):
@@ -89,22 +89,23 @@ class AnnotationRenderer:
                 label_text = re.sub(r'\s{2,}', ' ', label_text).strip()
                 text = ' '.join(s for s in (label_text if label else '', f'{annotation.confidence:.0%}' if confidence else '') if s)
                 if text:
-                    self.text(draw, text, x1, y1, color, font, width, height)
+                    self.text(draw, text, x1, y1, color, font, width, height,
+                              annotation.class_name in ('speed_vehicle', 'overspeed_vehicle'))
                 if identity:
                     self.text(draw, f'ID {annotation.target_id}', x1, y2, color, font, width, height)
         return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
 
     @staticmethod
-    def text(draw, text, x, y, color, font, width, height):
+    def text(draw, text, x, y, color, font, width, height, colored=False):
         # 靠边的标签移回画面内，避免顶部标签被裁掉。
         bounds = draw.textbbox((0,0), text, font=font)
         tw, th = bounds[2]-bounds[0]+8, bounds[3]-bounds[1]+6
         x = max(0, min(x, width-tw))
         y = max(0, min(y-th, height-th))
-        draw.rectangle((x,y,min(width-1,x+tw),min(height-1,y+th)), fill=color)
+        draw.rectangle((x,y,min(width-1,x+tw),min(height-1,y+th)), fill='#111827' if colored else color)
         rgb = tuple(int(color[i:i+2],16) for i in (1,3,5))
         ink = '#202020' if sum(a*b for a,b in zip(rgb,(.299,.587,.114))) > 160 else 'white'
-        draw.text((x+4,y+3-bounds[1]), text, font=font, fill=ink)
+        draw.text((x+4,y+3-bounds[1]), text, font=font, fill=color if colored else ink)
 
 
 class ExportJob:

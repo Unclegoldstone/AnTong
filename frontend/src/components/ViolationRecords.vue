@@ -25,7 +25,7 @@ watch(showGreenBoxes, enabled => {
 })
 const pages = computed(() => Math.max(1, Math.ceil(total.value / 30)))
 const categories: Record<string, string> = {
-  improper_attire: '不规范着装', intrusion: '危险区入侵',
+  improper_attire: '不规范着装', intrusion: '危险区入侵', overspeed: '车辆超速',
   no_hardhat: '未戴安全帽（历史）', no_safety_vest: '未穿安全服（历史）',
 }
 let requestId = 0
@@ -111,6 +111,7 @@ defineExpose({ open })
         <option value="">全部增量</option>
         <option value="increment_001_ppe">增量 1 · 着装</option>
         <option value="increment_003_danger_area">增量 3 · 入侵</option>
+        <option value="increment_004_vehicle_speed">增量 4 · 超速</option>
       </select>
       <select v-model="filters.category" aria-label="违规类别" @change="load()">
         <option value="">全部违规类别</option>
@@ -141,12 +142,13 @@ defineExpose({ open })
           <h3>{{ selected.source_code }} · {{ selected.source_name }}</h3>
           <time>{{ time(selected) }}</time>
           <span>{{ category(selected) }}</span>
-          <label class="evidence-green-toggle">
+          <strong v-if="selected.increment_id === 'increment_004_vehicle_speed'">{{ selected.output.annotations[0]?.label }}</strong>
+          <label v-else class="evidence-green-toggle">
             <input v-model="showGreenBoxes" type="checkbox" />
             未违规人员绿框
           </label>
         </header>
-        <p v-if="showGreenBoxes && !selected.non_violation_boxes?.length" class="evidence-green-note" role="status">
+        <p v-if="selected.increment_id !== 'increment_004_vehicle_speed' && showGreenBoxes && !selected.non_violation_boxes?.length" class="evidence-green-note" role="status">
           {{ selected.non_violation_boxes ? '本帧未检测到其他人员' : '这条记录未保存其他人员的位置，无法显示绿框' }}
         </p>
         <div class="evidence-frame">
@@ -157,7 +159,7 @@ defineExpose({ open })
               <span v-for="(coords, index) in selected.non_violation_boxes" :key="'green-' + index"
                     class="evidence-box non-violation" :style="boxStyle(coords)" aria-hidden="true"></span>
             </template>
-            <span v-for="(box, index) in selected.output.annotations" :key="box.id" class="evidence-box" :style="boxStyle(box.coordinates)">
+            <span v-if="selected.increment_id !== 'increment_004_vehicle_speed'" v-for="(box, index) in selected.output.annotations" :key="box.id" class="evidence-box" :style="boxStyle(box.coordinates)">
               <b v-if="selected.output.annotations.length > 1">{{ index + 1 }}</b>
             </span>
             <Expand class="expand-frame" :size="17" />

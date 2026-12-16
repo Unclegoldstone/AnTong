@@ -13,7 +13,7 @@ import SnapshotPanel from './components/SnapshotPanel.vue'
 import IndustrialScene from './components/IndustrialScene.vue'
 import { api } from './api'
 import { useWorkbench } from './composables/useWorkbench'
-import { clock, fileSize, normalizedRect, statsCsv, alarmTime, dangerPolygonIssue, validateSettings, inspectionDefaults } from './lib'
+import { clock, fileSize, normalizedRect, statsCsv, alarmTime, roadIssue, dangerPolygonIssue, validateSettings, inspectionDefaults } from './lib'
 import type { Box, Mode, Source, Detection } from './types'
 
 // 暂时隐藏C栏分析统计，恢复时设为true；统计数据仍照常更新。
@@ -236,7 +236,23 @@ function beginZone() {
   zonePoints.value = []
   video.value?.pause()
 }
+const isSpeed = computed(() => current.value?.draft.incrementId === 'increment_004_vehicle_speed')
+function loadRoadTest() {
+  if (!current.value || locked.value) return
+  current.value.draft.vehicleSpeed = {
+    length: 42, width: 10, maxSpeed: 30,
+    points: [[310/1920,859/1080],[1596/1920,595/1080],[430/1920,241/1080],[158/1920,274/1080]],
+  }
+}
 function saveZone() {
+  if (isSpeed.value && current.value?.draft.vehicleSpeed) {
+    const issue = roadIssue(zonePoints.value)
+    if (issue) return w.notify(issue)
+    current.value.draft.vehicleSpeed.points = zonePoints.value
+    zonePoints.value = []
+    drawingZone.value = false
+    return w.notify('测速区已标定，请保存配置')
+  }
   if (!current.value || zonePoints.value.length < 3) return w.notify('至少选择三个顶点')
   const issue = dangerPolygonIssue(zonePoints.value)
   if (issue) return w.notify(issue)
@@ -247,10 +263,15 @@ function saveZone() {
   w.notify('危险区已添加；保存配置后开始分析')
 }
 watch(locked, value => { if(value) { drawing.value=false; drawingZone.value=false; zonePoints.value=[] } })
-const zonePreview = computed(() => current.value?.draft.incrementId === 'increment_003_danger_area' && !locked.value ? current.value.draft.dangerArea?.regions || [] : [])
+const zonePreview = computed(() => {
+  if (locked.value) return []
+  const road = current.value?.draft.vehicleSpeed
+  if (isSpeed.value && road?.points.length === 4) return [{name: '测速区 · 限速 ' + road.maxSpeed + ' km/h', points: road.points}]
+  return current.value?.draft.incrementId === 'increment_003_danger_area' ? current.value.draft.dangerArea?.regions || [] : []
+})
 const zonePreviewDetections = computed<Detection[]>(()=>zonePreview.value.map((zone,i)=>{
   const xs=zone.points.map(p=>p[0]), ys=zone.points.map(p=>p[1])
-  return {id:'preview-zone-'+i,type:'polygon',points:zone.points,bbox:[Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)],label:zone.name,className:'danger_zone',confidence:1,warning:false,color:'#eab308'}
+  return {id:'preview-zone-'+i,type:'polygon',points:zone.points,bbox:[Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)],label:zone.name,className:isSpeed.value?'speed_zone':'danger_zone',confidence:1,warning:false,color:'#eab308'}
 }))
 const drawStart = ref<[number, number]>()
 const drawPointer = ref<number>()
@@ -389,7 +410,7 @@ function cancelDraw() {
 function drawDown(event: PointerEvent) {
   if (drawingZone.value && !locked.value && event.button === 0) {
     event.preventDefault(); event.stopPropagation()
-    if (zonePoints.value.length < 100) zonePoints.value.push(point(event))
+    if (zonePoints.value.length < (isSpeed.value ? 4 : 100)) zonePoints.value.push(point(event))
     return
   }
   if (!drawing.value || locked.value || !event.isPrimary || event.button !== 0) return
@@ -562,7 +583,7 @@ function onMediaError() {
             </div>
             <div class="playback-bar"><button class="icon-button" :disabled="networkPreview ? false : current?.seeking || (mode === 'api' && current?.status === 'running' ? false : isProcessed ? true : !hasPlayableUrl || !!mediaError || processingPending)" :aria-label="(networkPreview ? !networkPreviewPaused : playing) ? '暂停视频' : '播放视频'" @click="togglePlayback"><Pause v-if="networkPreview ? !networkPreviewPaused : playing" :size="17" fill="currentColor" /><Play v-else :size="17" fill="currentColor" /></button><span class="playback-time">{{ hasPlayableUrl ? clock(displayedTime) : 'LIVE' }}</span><input v-if="source?.kind === 'file'" aria-label="视频进度" class="seek-bar" type="range" min="0" :max="mediaDuration || 1" step="0.1" :value="displayedTime" :disabled="!mediaDuration || current?.preparing || ['starting', 'stopping'].includes(current?.status || '')" @input="previewVideoSeek" @change="commitVideoSeek" @pointercancel="draggingProgress = false" /><span v-else class="live-track"><i></i></span><span class="duration">{{ source?.kind === 'file' ? clock(mediaDuration) : cameraPlaybackLabel }}</span><button class="icon-button" :disabled="!hasPlayableUrl || isProcessed" :aria-label="muted ? '开启声音' : '静音'" @click="muted = !muted"><VolumeX v-if="muted" :size="17" /><Volume2 v-else :size="17" /></button><button class="icon-button" aria-label="视频全屏" :disabled="!source" @click="fullScreen"><Maximize2 :size="16" /></button></div>
           </div>
-          <div v-if="drawingZone" class="zone-edit-toolbar"><span>逐点点击画面绘制多边形（{{zonePoints.length}}点）</span><button @click="zonePoints.pop()">撤销顶点</button><button :disabled="zonePoints.length<3" @click="saveZone">闭合并添加</button><button @click="drawingZone=false;zonePoints=[]">取消</button></div>
+          <div v-if="drawingZone" class="zone-edit-toolbar"><span>{{ isSpeed ? '依次点击近左 → 近右 → 远右 → 远左' : '逐点点击画面绘制多边形' }}（{{zonePoints.length}}点）</span><button @click="zonePoints.pop()">撤销顶点</button><button :disabled="zonePoints.length<(isSpeed ? 4 : 3)" @click="saveZone">{{ isSpeed ? '确认标定' : '闭合并添加' }}</button><button @click="drawingZone=false;zonePoints=[]">取消</button></div>
           <div v-if="returnToIncrementDialog" class="zone-edit-toolbar"><span>在视频画面中完成区域设置后返回参数弹窗</span><button type="button" @click="finishIncrementRegion">返回参数设置</button></div>
           <div class="analysis-toolbar"><span class="analysis-badge" :class="reconnecting ? 'reconnecting' : current?.status"><span class="status-dot" :class="reconnecting ? 'amber' : current?.status === 'running' ? 'green' : current?.status === 'error' ? 'red' : 'gray'"></span>{{ taskStatus }}</span><span class="active-model"><Layers3 :size="13" />{{ activeModel?.name || '未配置增量' }}</span><span class="toolbar-spacer"></span><button :class="['toolbar-button', { toggled: showOverlay }]" :aria-pressed="showOverlay" @click="showOverlay = !showOverlay"><Eye :size="14" />结果叠加</button><button class="toolbar-button" :class="{ toggled: drawing }" :disabled="!source || locked || !!mediaError" :aria-pressed="drawing" @click="beginRoi()"><SquareDashed :size="14" />{{ drawing ? '取消选择ROI' : '选择ROI' }}</button></div>
           <div v-if="current?.error" class="error-banner"><Info :size="15" /><span>{{ current.error }}</span></div>
@@ -589,7 +610,7 @@ function onMediaError() {
             <template v-else-if="current.videoExport.status === 'completed'"><b>视频导出完成</b><span class="export-path">{{ current.videoExport.output_path }}</span></template>
             <span v-else class="export-error">{{ current.videoExport.error || '导出未完成' }}</span>
           </div>
-          <p v-if="mode === 'api' && source?.incrementIds?.some(id=>['increment_001_ppe','increment_003_danger_area'].includes(id)) && source.recordViolations !== false" class="recording-status">自动保存已开启 · 违规证据 {{ current?.violationRecords || 0 }} 条</p>
+          <p v-if="mode === 'api' && source?.incrementIds?.some(id=>['increment_001_ppe','increment_003_danger_area','increment_004_vehicle_speed'].includes(id)) && source.recordViolations !== false" class="recording-status">自动保存已开启 · 违规证据 {{ current?.violationRecords || 0 }} 条</p>
           <p v-if="current?.recordingError" class="export-error" role="alert">{{current.recordingError}}</p>
           <TrainingCaptureStatus v-if="mode === 'api' && source && current" :source="source" :task="current" />
           <p class="export-video-note">导出完整视频并保留原音轨。增量1按巡检设置分析。结果保存至 outputs，成功后替换同名文件。</p>
@@ -614,10 +635,10 @@ function onMediaError() {
             <div class="count-row"><span>{{ activeModel?.metricLabel || '当前目标' }}</span><strong>{{ current.stats.current }}<small>{{ activeModel?.id === 'fire_detector' ? '处' : '人' }}</small></strong></div>
           </div>
           <div v-else-if="!current?.output?.statistics.length && !(mode === 'mock' && current?.stats.frames)" class="statistics-empty">开始分析后，显示当前增量的统计个数</div>
-          <div v-if="mode === 'api' && ['increment_002_fire_smoke','increment_003_danger_area'].includes(current?.draft.incrementId || '')" class="alarm-history">
+          <div v-if="mode === 'api' && ['increment_002_fire_smoke','increment_003_danger_area','increment_004_vehicle_speed'].includes(current?.draft.incrementId || '')" class="alarm-history">
             <div class="alarm-history-heading"><h3>确认告警记录（最近500条）</h3><button type="button" class="text-button" :disabled="!current.alarmRecords?.length" @click="exportAlarms">导出记录</button></div>
             <p class="count-caption">视频显示确认时所在秒数；摄像头显示北京时间。</p>
-            <ol v-if="current.alarmRecords?.length"><li v-for="alarm in [...current.alarmRecords].filter(a=>a.increment_id===current.draft.incrementId).reverse()" :key="alarm.id"><div><b>{{ alarm.kind === 'intrusion' ? '危险区入侵报警' : alarm.kind === 'fire' ? '明火报警' : '烟雾报警' }}</b><time>{{ alarmTime(alarm) }}</time></div><small>{{alarm.region_name || '区域 #' + alarm.event_id}} · 第 {{ alarm.cycle_index }} 轮 · 片段 {{ alarm.segment_index }}</small></li></ol>
+            <ol v-if="current.alarmRecords?.length"><li v-for="alarm in [...current.alarmRecords].filter(a=>a.increment_id===current.draft.incrementId).reverse()" :key="alarm.id"><div><b>{{ alarm.kind === 'overspeed' ? '车辆超速 · ' + alarm.section_speed_kmh + ' km/h' : alarm.kind === 'intrusion' ? '危险区入侵报警' : alarm.kind === 'fire' ? '明火报警' : '烟雾报警' }}</b><time>{{ alarmTime(alarm) }}</time></div><small>{{alarm.kind === 'overspeed' ? '限速 ' + alarm.speed_limit_kmh + ' · 超 ' + alarm.excess_kmh + ' km/h' : alarm.region_name || '区域 #' + alarm.event_id}} · 第 {{ alarm.cycle_index }} 轮 · 片段 {{ alarm.segment_index }}</small></li></ol>
             <p v-else class="alarm-history-empty">暂无已确认告警</p>
           </div>
         </section>
@@ -630,6 +651,22 @@ function onMediaError() {
             <details class="settings-section model-parameters" open>
               <summary><SlidersHorizontal :size="15" /><span>模型参数设置</span><ChevronDown :size="15" class="section-chevron" /></summary>
               <div class="settings-section-body">
+            <template v-if="isSpeed && current.draft.vehicleSpeed">
+              <div class="parameter-row">
+                <div><label for="road-length">路长（米）</label><input id="road-length" v-model.number="current.draft.vehicleSpeed.length" type="number" min="0.01" step="0.01" :disabled="locked" /></div>
+                <div><label for="road-width">路宽（米）</label><input id="road-width" v-model.number="current.draft.vehicleSpeed.width" type="number" min="0.01" step="0.01" :disabled="locked" /></div>
+              </div>
+              <div class="parameter-row">
+                <div><label for="road-limit">限速（km/h）</label><input id="road-limit" v-model.number="current.draft.vehicleSpeed.maxSpeed" type="number" min="0.01" max="500" step="0.01" :disabled="locked" /></div>
+                <div><label>计时线间距</label><div class="static-parameter">{{ (current.draft.vehicleSpeed.length * 0.7).toFixed(2) }} 米</div></div>
+              </div>
+              <div class="danger-zone-setup">
+                <button type="button" class="primary-button danger-zone-draw-button" :disabled="locked || !source" @click="drawIncrementRegion('zone')"><SquareDashed :size="20" />{{current.draft.vehicleSpeed.points.length ? '重新标定测速区' : '标定测速区'}}</button>
+                <button type="button" class="text-button" :disabled="locked" @click="loadRoadTest">载入 Road_test 同机位标定（42 × 10 米，限速 30）</button>
+                <p class="algorithm-note">按近左、近右、远右、远左点选路面四角。两条蓝线自动生成。完整通过后才按区间均速判定超速，绿框估速仅供参考。请确保输入源 ROI 覆盖整个测速区。</p>
+                <p v-if="source?.recordViolations === false" class="algorithm-note">当前输入源已关闭自动保存，超速时不会保存抓拍。</p>
+              </div>
+            </template>
             <template v-if="current.draft.incrementId === 'increment_003_danger_area' && current.draft.dangerArea">
               <h4 class="danger-zone-step">1. ROI 检测范围</h4>
             <div class="region-status"><SquareDashed :size="14" /><span>{{ source?.roi ? 'ROI：仅选定区域参与推理' : 'ROI：默认全帧检测' }}</span><button type="button" class="text-button" :disabled="locked" @click="drawIncrementRegion('roi')">选择ROI</button><button v-if="source?.roi" type="button" class="icon-button" aria-label="清除ROI，恢复全帧" :disabled="locked" @click="w.setInputRoi(undefined)"><X :size="13" /></button></div>
@@ -642,7 +679,7 @@ function onMediaError() {
               <h4 class="danger-zone-step">3. 检测阈值</h4>
             </template>
             <div class="field-top threshold-label"><label for="threshold">{{ mode === 'api' && current.draft.incrementId === 'increment_001_ppe' ? '安全帽 / 背心检测阈值' : current.draft.incrementId === 'increment_002_fire_smoke' ? '明火检测阈值' : '置信度阈值' }}</label><output for="threshold">{{ current.draft.threshold.toFixed(2) }}</output></div><input id="threshold" v-model.number="current.draft.threshold" class="threshold-slider" type="range" min="0.1" max="0.99" step="0.01" :disabled="locked" /><div class="range-labels"><span>更高召回</span><span>更高置信度</span></div>
-            <div class="parameter-row"><div><label for="fps">{{ mode === 'api' ? '播放上限' : '分析频率' }} <span>帧/秒</span></label><input id="fps" v-model.number="current.draft.sampleFps" type="number" min="1" max="25" step="1" :disabled="locked" /></div><div v-if="mode === 'mock'"><label for="duration">持续确认 <span>秒</span></label><input id="duration" v-model.number="current.draft.duration" type="number" min="0" max="60" step="0.5" :disabled="locked" /></div><div v-else><label>处理方式</label><div class="static-parameter">{{ current.draft.incrementId === 'increment_002_fire_smoke' ? '采样检测 + 时间确认' : current.draft.incrementId === 'increment_003_danger_area' ? '逐帧跟踪 + 入区确认' : '定期抽帧巡检' }}</div></div></div>
+            <div class="parameter-row"><div><label for="fps">{{ mode === 'api' ? '播放上限' : '分析频率' }} <span>帧/秒</span></label><input id="fps" v-model.number="current.draft.sampleFps" type="number" min="1" max="25" step="1" :disabled="locked" /></div><div v-if="mode === 'mock'"><label for="duration">持续确认 <span>秒</span></label><input id="duration" v-model.number="current.draft.duration" type="number" min="0" max="60" step="0.5" :disabled="locked" /></div><div v-else><label>处理方式</label><div class="static-parameter">{{ current.draft.incrementId === 'increment_002_fire_smoke' ? '采样检测 + 时间确认' : current.draft.incrementId === 'increment_003_danger_area' ? '逐帧跟踪 + 入区确认' : isSpeed ? '逐帧跟踪 + 区间测速' : '定期抽帧巡检' }}</div></div></div>
             <label v-if="source?.kind === 'file'" class="loop-option"><input v-model="source.loop" type="checkbox" :disabled="locked" />视频循环分析<small>每轮重新分析，直到手动停止。</small></label>
             <div v-if="mode === 'api' && current.draft.incrementId === 'increment_001_ppe'" class="algorithm-settings">
               <label class="algorithm-field" for="person-confidence">人员检测阈值（默认 {{ inspectionDefaults.personConfidence.toFixed(2) }}）<input id="person-confidence" v-model.number="current.draft.personConfidence" type="number" min="0.01" max="0.99" step="0.01" :disabled="locked" /></label>
@@ -700,7 +737,7 @@ function onMediaError() {
     <ViolationRecords ref="violationRecords" :base-url="baseUrl" />
     <dialog ref="sourceDialog" class="modal source-config-modal" @close="sourceEditorOpen = false"><form @submit.prevent="saveSource"><div class="modal-heading"><h2>{{ editorId ? '编辑输入源' : '添加输入源' }}</h2><button type="button" class="icon-button" aria-label="关闭输入源设置" @click="sourceDialog?.close()"><X :size="18" /></button></div>
       <label class="modal-label" for="input-name">输入源名称</label><input id="input-name" v-model="editorName" maxlength="80" required />
-      <label class="modal-label" for="source-code">源编号（保存目录）</label><input id="source-code" v-model="editorCode" maxlength="64" placeholder="留空自动生成，例如 source_001" /><label class="loop-option"><input v-model="editorRecording" type="checkbox" />自动保存增量1巡检和增量3违规记录</label><p class="modal-hint">增量1每次巡检保存统计，确认违规时另存图片。关闭后不保存巡检历史和违规证据。增量2暂不记录。OCR 读取完整画面顶部 20% 区域。</p>
+      <label class="modal-label" for="source-code">源编号（保存目录）</label><input id="source-code" v-model="editorCode" maxlength="64" placeholder="留空自动生成，例如 source_001" /><label class="loop-option"><input v-model="editorRecording" type="checkbox" />自动保存增量1巡检、增量3入侵和增量4超速记录</label><p class="modal-hint">增量1每次巡检保存统计，确认违规时另存图片。增量4每次超速保存一张区间内抓拍。关闭后不保存巡检历史和违规证据。增量2暂不记录。OCR 读取完整画面顶部 20% 区域。</p>
       <template v-if="mode === 'api'">
         <label class="loop-option"><input id="collect-training-data" v-model="editorTraining" type="checkbox" aria-describedby="training-data-hint" />开启模型训练数据采集</label>
         <p id="training-data-hint" class="modal-hint">保存增量 1 每张实际推理帧的完整原图和预测文件。原图包含 ROI 以外的画面，无检测框。无人或未发现违规时也保存。目录可在全局设置中修改。</p>

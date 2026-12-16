@@ -11,6 +11,7 @@ export function normalizeSettings(s: Settings): Settings & { personConfidence: n
     inspectionSamples: s.inspectionSamples ?? inspectionDefaults.inspectionSamples,
     vestReview: s.vestReview ?? inspectionDefaults.vestReview,
     personConfidence: s.personConfidence ?? inspectionDefaults.personConfidence,
+    vehicleSpeed: { length: 42, width: 10, maxSpeed: 30, points: [], ...s.vehicleSpeed },
     dangerArea: { model: 'yolo11m', regions: [], confirm: .5, recover: 1, lost: 1, cooldown: 3, ...s.dangerArea }, fireSmoke: { interval: .2, fire_window: 2, fire_ratio: .4, smoke_confidence: .35, fire_fast_confidence: .5, smoke_window: 3, smoke_ratio: .7, end_after: 5, ...s.fireSmoke },
     tracker: { track_high_thresh: .25, track_low_thresh: .1, new_track_thresh: .25, track_buffer: 30, match_thresh: .8, fuse_score: true, ...s.tracker },
     confirmation: { window: 1, min_samples: 3, ratio: .8, min_span: .3, stale: 1.5, lost_timeout: 2, ...s.confirmation },
@@ -19,6 +20,7 @@ export function normalizeSettings(s: Settings): Settings & { personConfidence: n
 
 export const emptyStats = (): Stats => ({ current: 0, total: null, events: 0, frames: 0, latency: null, updatedAt: null })
 export function primaryCount(metrics: Metric[], incrementId: string): number {
+  if (incrementId === 'increment_004_vehicle_speed') return metrics.find(m => m.key === 'overspeed_alarm_events')?.value || 0
   if (incrementId === 'increment_003_danger_area') return metrics.find(m => m.key === 'intrusion_person')?.value || 0
   if (incrementId === 'increment_002_fire_smoke') return metrics.filter(m => ['fire', 'smoke'].includes(m.key)).reduce((sum, m) => sum + m.value, 0)
   return metrics.find(m => m.key === 'improper_attire')?.value || 0
@@ -63,7 +65,21 @@ export function validateSettings(s: Settings, requiresRegion = false): string | 
     for (const zone of d.regions) { const issue=dangerPolygonIssue(zone.points); if(issue) return issue; if(!zone.name.trim()) return '请填写危险区名称' }
     if (![d.confirm, d.recover, d.cooldown].every(v => Number.isFinite(v) && v >= 0) || !inRange(d.lost, .05, 60)) return '危险区报警时间参数无效'
   }
+  if (s.incrementId === 'increment_004_vehicle_speed') {
+    const road = config.vehicleSpeed!
+    if (!(road.length > 0 && road.length <= 10000 && road.width > 0 && road.width <= 1000)) return '请填写有效的路长和路宽（米）'
+    if (!(road.maxSpeed > 0 && road.maxSpeed <= 500) || Math.abs(road.maxSpeed*100 - Math.round(road.maxSpeed*100)) > 1e-6) return '限速应大于 0 且不超过 500 km/h，最多两位小数'
+    return roadIssue(road.points)
+  }
   if (requiresRegion && s.incrementId !== 'increment_003_danger_area' && !s.roi) return '请先在视频画面中绘制检测区域'
+  return null
+}
+export function roadIssue(points: [number, number][]): string | null {
+  if (points.length !== 4 || points.some(p => p.some(v => !Number.isFinite(v) || v < 0 || v > 1))) return '请在画面上标定测速区的四个顶点'
+  for (const [i, [x,y]] of points.entries()) {
+    const [a,b] = points[(i+3)%4], [c,d] = points[(i+1)%4]
+    if ((x-a)*(d-y) - (y-b)*(c-x) >= -1e-6) return '请按近左、近右、远右、远左顺序标定凸四边形'
+  }
   return null
 }
 export function dangerPolygonIssue(points: [number,number][]): string | null {
@@ -117,6 +133,8 @@ export const annotationClasses = [
   { key: 'Person', name: '人员', legacy: true }, { key: 'Hardhat', name: '已戴安全帽', legacy: true },
   { key: 'NO-Hardhat', name: '未戴安全帽', legacy: true },
   { key: 'Safety Vest', name: '已穿安全服', legacy: true }, { key: 'NO-Safety Vest', name: '未穿安全服', legacy: true },
+  { key: 'speed_zone', name: '测速区' }, { key: 'speed_gate', name: '计时线' },
+  { key: 'speed_vehicle', name: '测速车辆' }, { key: 'overspeed_vehicle', name: '超速车辆' },
   { key: 'danger_zone', name: '危险区域' }, { key: 'danger_person', name: '区域检测人员' }, { key: 'intrusion_person', name: '入侵人员' },
   { key: 'fire', name: '明火' }, { key: 'smoke', name: '烟雾' },
 ]
@@ -126,7 +144,7 @@ export function annotationOptions(incrementIds?: string[], classNames?: string[]
   if (classNames) return [...new Set(classNames)].map(key => ({key,name:annotationClasses.find(c => c.key === key)?.name || key}))
   return annotationClasses.filter(item => {
     if (item.legacy) return false
-    const id = ['fire','smoke'].includes(item.key) ? 'increment_002_fire_smoke' : ['danger_zone','danger_person','intrusion_person'].includes(item.key) ? 'increment_003_danger_area' : 'increment_001_ppe'
+    const id = ['speed_zone','speed_gate','speed_vehicle','overspeed_vehicle'].includes(item.key) ? 'increment_004_vehicle_speed' : ['fire','smoke'].includes(item.key) ? 'increment_002_fire_smoke' : ['danger_zone','danger_person','intrusion_person'].includes(item.key) ? 'increment_003_danger_area' : 'increment_001_ppe'
     return !incrementIds || incrementIds.includes(id)
   })
 }

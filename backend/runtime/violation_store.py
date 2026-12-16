@@ -1,5 +1,5 @@
 """从违规证据 JSON、按日巡检记录 JSONL 和旧版巡检 JSON 重建 SQLite 检索索引。"""
-from datetime import datetime
+from datetime import datetime, timedelta
 from contextlib import contextmanager
 import hashlib
 import json
@@ -11,6 +11,10 @@ import sqlite3
 import threading
 from uuid import uuid4
 import cv2
+import numpy as np
+from common.schemas import VideoDisplaySettings
+from increments.increment_004_vehicle_speed.inference import INCREMENT_ID as SPEED, vehicle
+from runtime.video_export import AnnotationRenderer
 from common.time_ocr import TimestampOCR, parse_overlay_time
 
 PPE = 'increment_001_ppe'
@@ -42,6 +46,8 @@ def safe_code(value):
 def triggers(output):
     if not output.sampled:
         return []
+    if output.increment_id == SPEED:
+        return ['overspeed'] if any(a.kind == 'overspeed' for a in output.alarms) else []
     if output.increment_id == DANGER:
         return ['intrusion'] if any(a.kind == 'intrusion' for a in output.alarms) else []
     values = {m.key: m.value for m in output.statistics}
@@ -57,6 +63,8 @@ def _violation_box(increment, box):
     if box.get('type', 'bbox') != 'bbox':
         return False
     kind = box.get('class_name')
+    if increment == SPEED:
+        return kind == 'overspeed_vehicle'
     if increment == DANGER:
         return kind == 'intrusion_person'
     if increment != PPE:
@@ -278,16 +286,40 @@ class ViolationStore:
                     self._index_inspection(db, summary)
                     self._append_inspection(summary)
                     summary = None
-        return self._save_violations(task, frame, outputs, media_ms, occurred_at, summary)
+        regular = [out for out in outputs if out.increment_id != SPEED]
+        records = self._save_violations(task, frame, regular, media_ms, occurred_at, summary)
+        for out in outputs:
+            if out.increment_id != SPEED:
+                continue
+            for alarm in out.alarms:
+                photo = out._captures.get(alarm.target_id)
+                if photo is None:
+                    task.recording_error = '超速已确认，但未取得区间内真实画面，未保存抓拍'
+                    continue
+                # 告警保留确认帧时间，证据使用区间内抓拍帧的位置和原始框。
+                delay = out.timestamp_ms - photo.timestamp_ms
+                position = max(0., media_ms - delay)
+                label = (f'区间 {alarm.section_speed_kmh:.2f} km/h · 限速 {alarm.speed_limit_kmh:g}'
+                         f' · 超 {alarm.excess_kmh:.2f} km/h')
+                mark = vehicle(alarm.target_id, photo.box, photo.score, label, True)
+                evidence = out.model_copy(update=dict(annotations=[mark], alarms=[alarm],
+                    timestamp_ms=photo.timestamp_ms, frame_id=photo.frame_id, media_timestamp_ms=position))
+                original = cv2.imdecode(np.frombuffer(photo.jpeg, np.uint8), cv2.IMREAD_COLOR)
+                records.extend(self._save_violations(task, original, [evidence], position, occurred_at,
+                                                     None, capture_delay=delay))
+        return records
 
-    def _save_violations(self, task, frame, outputs, media_ms, occurred_at, summary):
+    def _save_violations(self, task, frame, outputs, media_ms, occurred_at, summary, capture_delay=0):
         candidates = [(out, triggers(out)) for out in outputs]
         candidates = [(out, kinds) for out, kinds in candidates if kinds]
         if not candidates:
             return []
         timestamp = self.ocr.read(frame, task.request.ocr_roi)
         overlay = parse_overlay_time(timestamp.get('value') or '')
-        saved = datetime.fromisoformat(occurred_at)
+        saved = datetime.fromisoformat(occurred_at) - timedelta(milliseconds=capture_delay)
+        if candidates[0][0].increment_id == SPEED:
+            display = VideoDisplaySettings(confidence=False, ids=False, lineWidth=max(2, frame.shape[1]/480))
+            frame = AnnotationRenderer(display).render(frame, outputs)
         if overlay:
             date, clock = overlay.strftime('%Y-%m-%d'), overlay.strftime('%H-%M-%S')
         elif task.request.source_type == 'camera':
@@ -322,6 +354,9 @@ class ViolationStore:
                 values = {m.key:m.value for m in output.statistics}
                 keys = ('person','intrusion_person') if output.increment_id == DANGER else ('improper_attire',)
                 tag = '-'.join(str(values.get(key,0)) for key in keys)
+                if output.increment_id == SPEED:
+                    alarm = output.alarms[0]
+                    tag = f'{alarm.target_id}-{alarm.section_speed_kmh:.2f}kmh'
                 folder = self.contained(f'{source_code}/{date}/{safe_code(output.increment_id)}')
                 folder.mkdir(parents=True, exist_ok=True)
                 stem = f'{clock}_[{tag}]'

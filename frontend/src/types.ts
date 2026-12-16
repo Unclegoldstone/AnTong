@@ -66,6 +66,7 @@ export interface DangerAreaSettings {
   cooldown: number
 }
 export interface Settings {
+  vehicleSpeed?: { points: [number, number][]; length: number; width: number; maxSpeed: number }
   dangerArea?: DangerAreaSettings
   incrementId: string
   /** 旧版单帧快照字段。升级为巡检配置后不再提交此字段。 */
@@ -248,7 +249,12 @@ export interface Annotation {
 }
 export interface AlarmRecord {
   id: string
-  kind: 'fire' | 'smoke' | 'intrusion'
+  kind: 'fire' | 'smoke' | 'intrusion' | 'overspeed'
+  section_speed_kmh?: number
+  speed_limit_kmh?: number
+  excess_kmh?: number
+  section_distance_m?: number
+  section_time_s?: number
   region_name?: string | null
   target_id?: string | null
   event_id: number

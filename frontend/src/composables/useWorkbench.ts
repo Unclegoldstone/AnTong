@@ -424,6 +424,7 @@ export function useWorkbench() {
       // 换内容后旧危险区不可直接套用到另一机位或录像。
       for(const config of [task.draft, task.settings, ...Object.values(task.algorithmDrafts || {})]) {
         if(config.dangerArea) config.dangerArea.regions=[]
+        if(config.vehicleSpeed) config.vehicleSpeed.points=[]
       }
     }
     const incrementIds = input.incrementIds
@@ -453,7 +454,7 @@ export function useWorkbench() {
     if (!task) return
     task.algorithmDrafts ||= {}
     task.algorithmDrafts[task.draft.incrementId] = clone(task.draft)
-    task.draft = clone(task.algorithmDrafts[id] || normalizeSettings({ incrementId: id, threshold: id === 'increment_003_danger_area' ? .2 : .25, sampleFps: 25, duration: 0 }))
+    task.draft = clone(task.algorithmDrafts[id] || normalizeSettings({ incrementId: id, threshold: id === 'increment_004_vehicle_speed' ? .1 : id === 'increment_003_danger_area' ? .2 : .25, sampleFps: 25, duration: 0 }))
     task.draft.roi = source.value?.roi
     if (task.outputs?.[id]) {
       task.output = task.outputs[id]
@@ -525,7 +526,7 @@ export function useWorkbench() {
     // 点击时冻结所有已选增量和显示参数，后续编辑不影响正在导出的文件。
     const sourceSnapshot = { ...selected }
     const drafts = { ...task.algorithmDrafts, [task.draft.incrementId]: task.draft }
-    const algorithms = clone(selected.incrementIds.map(id => ({ ...(drafts[id] || normalizeSettings({ incrementId: id, threshold: id === 'increment_003_danger_area' ? .2 : .25, sampleFps: 25, duration: 0 })), roi: selected.roi })))
+    const algorithms = clone(selected.incrementIds.map(id => ({ ...(drafts[id] || normalizeSettings({ incrementId: id, threshold: id === 'increment_004_vehicle_speed' ? .1 : id === 'increment_003_danger_area' ? .2 : .25, sampleFps: 25, duration: 0 })), roi: selected.roi })))
     for (const config of algorithms) {
       const issue = validateSettings(config, increments.value.find(m => m.id === config.incrementId)?.requiresRegion)
       if (issue) return notify(issue)

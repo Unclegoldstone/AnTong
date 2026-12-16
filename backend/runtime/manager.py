@@ -188,6 +188,8 @@ class TaskManager:
                     return existing
         for config in request.selected_algorithms():
             self.registry.get(config.incrementId)
+            if config.incrementId == 'increment_004_vehicle_speed' and not config.vehicleSpeed.points:
+                raise ValueError('请先为增量4标定测速区')
             if config.incrementId == 'increment_003_danger_area' and not config.dangerArea.regions:
                 raise ValueError('请先为增量3绘制危险区')
         if request.source_type == "camera":
