@@ -94,6 +94,7 @@ const passageDialog = ref<HTMLDialogElement>()
 const showingPassages = ref(false)
 const inspectionDialog = ref<HTMLDialogElement>()
 const showingInspections = ref(false)
+const inspectionHistory = ref<InstanceType<typeof InspectionHistory>>()
 
 watch(() => [source.value?.id, source.value?.streamUrl, current.value?.status, baseUrl.value, mode.value], (_, __, onCleanup) => {
   const input = source.value
@@ -673,8 +674,8 @@ function onMediaError() {
                 <div class="algorithm-grid">
                   <label class="algorithm-field">抓拍模式
                     <select v-model="current.draft.vehicleSpeed.captureMode" :disabled="locked">
-                      <option value="all">全部车辆抓拍</option>
-                      <option value="overspeed">仅超速车辆抓拍</option>
+                      <option value="all">全部车辆抓拍（入口、出口）</option>
+                      <option value="overspeed">仅超速车辆抓拍（入口、出口）</option>
                       <option value="none">仅记录数据</option>
                     </select>
                   </label>
@@ -755,7 +756,7 @@ function onMediaError() {
         <h2 id="inspection-title"><Clock3 :size="19" />增量 1 着装检测记录</h2>
         <button type="button" class="icon-button" aria-label="关闭着装检测记录" @click="inspectionDialog?.close()"><X :size="18" /></button>
       </div>
-      <InspectionHistory v-if="showingInspections" :base-url="baseUrl" @evidence="violationRecords?.open($event)" />
+      <InspectionHistory v-if="showingInspections" ref="inspectionHistory" :base-url="baseUrl" @evidence="violationRecords?.open($event)" />
     </dialog>
     <dialog ref="passageDialog" class="modal inspection-history-modal" aria-labelledby="passage-title" @close="showingPassages = false">
       <div class="modal-heading">
@@ -764,10 +765,10 @@ function onMediaError() {
       </div>
       <VehiclePassages v-if="showingPassages" :base-url="baseUrl" />
     </dialog>
-    <ViolationRecords ref="violationRecords" :base-url="baseUrl" />
+    <ViolationRecords ref="violationRecords" :base-url="baseUrl" @reviewed="inspectionHistory?.refresh()" />
     <dialog ref="sourceDialog" class="modal source-config-modal" @close="sourceEditorOpen = false"><form @submit.prevent="saveSource"><div class="modal-heading"><h2>{{ editorId ? '编辑输入源' : '添加输入源' }}</h2><button type="button" class="icon-button" aria-label="关闭输入源设置" @click="sourceDialog?.close()"><X :size="18" /></button></div>
       <label class="modal-label" for="input-name">输入源名称</label><input id="input-name" v-model="editorName" maxlength="80" required />
-      <label class="modal-label" for="source-code">源编号（保存目录）</label><input id="source-code" v-model="editorCode" maxlength="64" placeholder="留空自动生成，例如 source_001" /><label class="loop-option"><input v-model="editorRecording" type="checkbox" />自动保存增量1着装检测、增量3入侵和增量4车辆通行记录</label><p class="modal-hint">增量1每轮着装检测保存统计结果，确认违规时另存图片。增量4默认每辆车完成区间测速后保存一张照片。关闭后不保存着装检测、车辆通行记录和违规证据。增量2暂不记录。OCR 读取完整画面顶部 20% 区域。</p>
+      <label class="modal-label" for="source-code">源编号（保存目录）</label><input id="source-code" v-model="editorCode" maxlength="64" placeholder="留空自动生成，例如 source_001" /><label class="loop-option"><input v-model="editorRecording" type="checkbox" />自动保存增量1着装检测、增量3入侵和增量4车辆通行记录</label><p class="modal-hint">增量1每轮着装检测保存统计结果，确认违规时另存图片。增量4默认在每辆车完成区间测速后保存入口和出口各一张照片。关闭后不保存着装检测、车辆通行记录和违规证据。增量2暂不记录。OCR 读取完整画面顶部 20% 区域。</p>
       <template v-if="mode === 'api'">
         <label class="loop-option"><input id="collect-training-data" v-model="editorTraining" type="checkbox" aria-describedby="training-data-hint" />开启模型训练数据采集</label>
         <p id="training-data-hint" class="modal-hint">保存增量 1 每张实际推理帧的完整原图和预测文件。原图包含 ROI 以外的画面，无检测框。无人或未发现违规时也保存。目录可在全局设置中修改。</p>

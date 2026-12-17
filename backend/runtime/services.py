@@ -127,9 +127,9 @@ def default_registry():
         'requiresRegion': True, 'supportsEvents': True, 'streamProtocol': 'frame_ack_v1',
     }, DangerAreaDetector, lambda: all((DANGER_ROOT / 'weights' / name).is_file() for name in ('yolo11m.pt','yolov8n.pt')) and find_spec('ultralytics') is not None))
     registry.register(IncrementService({
-        'id': SPEED, 'name': '增量4 · 车辆区间测速', 'version': '1.1.0',
+        'id': SPEED, 'name': '增量4 · 车辆区间测速', 'version': '1.2.0',
         'category': '车辆跟踪与超速检测', 'metricLabel': '累计超速车辆',
-        'description': '双向跟踪车辆。完整通过两条计时线后按区间均速判断超速，默认每次通行抓拍一张，超速时额外告警。',
+        'description': '双向跟踪车辆。完整通过两条计时线后按区间均速判断超速，默认在入口和出口各抓拍一张，超速时额外告警。',
         'requiresRegion': True, 'supportsEvents': True, 'streamProtocol': 'frame_ack_v1',
     }, VehicleSpeedDetector, lambda: WEIGHTS.is_file() and find_spec('ultralytics') is not None))
     return registry

@@ -52,7 +52,7 @@ class VehicleSpeedTests(unittest.TestCase):
         self.assertEqual(self.s.count, 1)
         self.assertFalse(self.s.captures)
 
-    def test_simultaneous_cars_one_photo_each(self):
+    def test_simultaneous_cars_two_gate_photos_each(self):
         events = []
         for i in range(66):
             out = self.observe(i, i*50, i*.5, i*.5)
@@ -64,8 +64,11 @@ class VehicleSpeedTests(unittest.TestCase):
         self.assertNotIn('_captures', out.model_dump(mode='json'))
         for alarm in out.alarms:
             self.assertEqual((alarm.section_speed_kmh, alarm.excess_kmh), (36., 6.))
-            photo = out._captures[alarm.target_id]
-            self.assertTrue(alarm.first_detected_ms < photo.timestamp_ms < alarm.timestamp_ms)
+            pair = out._captures[alarm.target_id]
+            self.assertEqual(set(pair), {'entry','exit'})
+            self.assertAlmostEqual(pair['entry'].timestamp_ms, alarm.first_detected_ms, delta=.01)
+            self.assertAlmostEqual(pair['exit'].timestamp_ms, alarm.first_detected_ms + 1000*alarm.section_time_s, delta=.01)
+            self.assertEqual((pair['entry'].frame_id,pair['exit'].frame_id), (4,60))
         task = SimpleNamespace(request=TaskRequest(source_id='road', settings=self.config,
             record_violations=True), metadata={}, id='test', cycle_index=1, segment_index=1,
             model_versions={INCREMENT_ID:'1.0.0'})
@@ -84,6 +87,44 @@ class VehicleSpeedTests(unittest.TestCase):
                 image = cv2.imdecode(np.fromfile(store.root / record['image_path'], np.uint8), 1)
                 self.assertAlmostEqual(int(image[0,0,0]), record['frame_id'], delta=2)
                 self.assertGreater(image[:,:,2].max(), 200)
+                for gate,expected_frame in [('entry',4),('exit',60)]:
+                    info = record['photos'][gate]
+                    self.assertEqual(info['status'],'saved')
+                    self.assertEqual(info['frame_id'], expected_frame)
+                    self.assertEqual(info['annotation']['target_id'],mark['target_id'])
+                    self.assertEqual(info['annotation']['color'],RED)
+                    self.assertIn('36.00 km/h',info['annotation']['label'])
+                    img = cv2.imdecode(np.fromfile(store.root/info['image_path'], np.uint8),1)
+                    self.assertAlmostEqual(int(img[0,0,0]),expected_frame,delta=2)
+
+    def test_short_gap_uses_real_frames_on_inside_of_both_gates(self):
+        for i in range(65):
+            out = self.observe(i,i*50,*(() if i in (4,60) else (i*.5,)))
+            if out._passages:
+                pair = out._captures['1']
+                self.assertEqual((pair['entry'].frame_id, pair['exit'].frame_id),(5,59))
+                break
+        else:
+            self.fail('未完成区间测速')
+
+    def test_no_vehicle_frame_near_entry_keeps_only_exit(self):
+        for i,y in enumerate([0,1,12,20,27,31,33]):
+            out = self.observe(i,i*100,y)
+            if out._passages:
+                pair = out._captures['1']
+                self.assertEqual(set(pair), {'exit'})
+                self.assertEqual(pair['exit'].frame_id, 4)
+                return
+        self.fail('未完成区间测速')
+
+    def test_reentry_discards_earlier_entry(self):
+        positions = [0,1,2.5,3,2.5,1,0,1,2,3] + list(range(4,33))
+        for i,y in enumerate(positions):
+            out = self.observe(i,i*100,y)
+            if out._passages:
+                self.assertEqual(out._captures['1']['entry'].frame_id, 8)
+                return
+        self.fail('重新进入时未取得过线照片')
 
     def test_partial_pass_and_gap_fill(self):
         first = self.observe(0, 0, 12)

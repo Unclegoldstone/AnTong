@@ -61,7 +61,7 @@ class PassageWriter:
             try:
                 record = self.archive.write(**job)
                 self.violations += int(bool(record['categories']))
-                if record['photo_status'] in ('missing', 'failed'):
+                if any(item['status'] in ('missing', 'failed') for item in record['photos'].values()):
                     self.error = '已保存通行数据，部分车辆无有效抓拍，请检查跟踪及磁盘空间'
             except Exception:
                 logger.exception('通行记录写入失败')
@@ -85,6 +85,10 @@ class PassageArchive:
         p = record['passage']
         summary = {k:record[k] for k in ('id','source_code','source_name','saved_at','photo_status','video_seconds')}
         summary.update(p)
+        if 'photos' in record:
+            summary['photos'] = {gate: {key: item.get(key) for key in
+                ('status', 'timestamp_ms', 'video_seconds', 'frame_id', 'timestamp')}
+                for gate, item in record['photos'].items()}
         db.execute("""INSERT OR REPLACE INTO passages
             (id,source_code,source_name,input_id,passed_at,saved_at,speed_kmh,overspeed,direction,
              photo_status,metadata_path,summary) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -99,7 +103,9 @@ class PassageArchive:
             try:
                 record = json.loads(self.store.contained(path).read_text(encoding='utf-8'))
                 if record['record_type'] == 'vehicle_passage':
-                    if record['photo_status'] == 'saved' and not path.with_suffix('.jpg').is_file():
+                    if 'photos' in record:
+                        self._sync_photos(record,path)
+                    elif record['photo_status'] == 'saved' and not path.with_suffix('.jpg').is_file():
                         record.update(photo_status='missing', image_path=None)
                     self.index(db, record, path)
             except (OSError, KeyError, TypeError, ValueError):
@@ -118,104 +124,158 @@ class PassageArchive:
                         or rel[3] not in ('normal','overspeed') or not path.stem.endswith('_'+row['id'])):
                     raise ValueError('车辆记录路径不一致')
                 record = json.loads(path.read_text(encoding='utf-8'))
-                jpg = path.with_suffix('.jpg')
                 if (record['id'] != row['id'] or record['record_type'] != 'vehicle_passage'
                         or record['input_id'] != input_id or record['source_code'] != source):
                     raise ValueError('车辆记录来源不一致')
-                jpg.unlink(missing_ok=True)
+                if 'photos' in record:
+                    for gate in ('entry','exit'):
+                        self._path(path,gate).unlink(missing_ok=True)
+                        record['photos'][gate].update(status='expired',image_path=None)
+                else:
+                    path.with_suffix('.jpg').unlink(missing_ok=True)
                 record.update(image_path=None, photo_status='expired')
                 self.store.atomic_json(path, record)
                 self.index(db, record, path)
 
-    def write(self, *, context, out, passage, photo, config, media_ms, occurred_at, ocr_roi):
+    @staticmethod
+    def _path(path, gate):
+        return path.with_name(f'{path.stem}_{gate}.jpg')
+
+    def _sync_photos(self, record, path):
+        """更新两张照片的状态及旧版单图接口使用的封面。"""
+        photos = record['photos']
+        cover = None
+        for gate in ('entry', 'exit'):
+            item = photos[gate]
+            jpg = self._path(path, gate)
+            if item['status'] == 'saved' and not jpg.is_file():
+                item.update(status='missing', image_path=None)
+            if item['status'] == 'saved' and cover is None:
+                cover = item
+        if cover:
+            record.update(photo_status='saved', image_path=cover['image_path'],
+                          timestamp=cover['timestamp'], video_seconds=cover['video_seconds'],
+                          frame_id=cover['frame_id'])
+            record['output'].update(annotations=[cover['annotation']], frame_id=cover['frame_id'],
+                                    timestamp_ms=cover['timestamp_ms'], media_timestamp_ms=cover['media_ms'])
+        else:
+            statuses = {item['status'] for item in photos.values()}
+            record.update(image_path=None, photo_status=next(
+                key for key in ('expired','disabled','failed','missing') if key in statuses))
+
+    def _save_gate(self, path, gate, photo, original, out, passage, label, timing, quality):
+        name = '入口' if gate == 'entry' else '出口'
+        mark = vehicle(passage.target_id, photo.box, photo.score, f'{name} · {label}', passage.overspeed)
+        jpg = self._path(path, gate)
+        tmp = jpg.with_suffix('.jpg.tmp')
+        item = dict(timing, frame_id=photo.frame_id, timestamp_ms=photo.timestamp_ms,
+                    annotation=mark.model_dump(mode='json'), image_path=None, status='failed')
+        try:
+            display = VideoDisplaySettings(confidence=False, ids=False,
+                lineWidth=max(2,min(8,original.shape[1]/480)))
+            evidence = out.model_copy(update={'annotations':[mark]})
+            frame = AnnotationRenderer(display).render(original,[evidence])
+            ok, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY,quality])
+            if not ok:
+                raise ValueError('抓拍编码失败')
+            tmp.write_bytes(encoded.tobytes())
+            os.replace(tmp,jpg)
+            item.update(status='saved', image_path=str(jpg.relative_to(self.store.root)))
+        except Exception:
+            logger.exception('车辆%s照片保存失败', name)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return item
+
+    def write(self, *, context, out, passage, photos, config, media_ms, occurred_at, ocr_roi):
         p = passage
         over = p.overspeed
         ident = uuid4().hex
         requested = config.captureMode == 'all' or (config.captureMode == 'overspeed' and over)
-        delay = out.timestamp_ms - photo.timestamp_ms if photo else 0
-        position = max(0., media_ms - delay)
         confirmed = datetime.fromisoformat(occurred_at)
-        timestamp = {'source':'unrecognized','value':None}
-        original = None
-        if photo:
-            original = cv2.imdecode(np.frombuffer(photo.jpeg, np.uint8), cv2.IMREAD_COLOR)
-            if original is not None:
-                try:
-                    timestamp.update(self.store.ocr.read(original, ocr_roi))
-                except Exception:
-                    logger.warning('抓拍时间识别失败，改用系统时间')
-        overlay = parse_overlay_time(timestamp.get('value') or '')
-        if overlay:
-            passed_at = overlay + timedelta(milliseconds=delay)
-            time_source = 'ocr'
-        else:
-            passed_at = confirmed
-            time_source = 'system'
-            if context['source_type'] == 'camera':
+        file_input = context['source_type']=='file'
+        passed_at, time_source = confirmed, 'system'
+        shots, decoded = {}, {}
+        for gate in ('entry', 'exit'):
+            photo = photos.get(gate)
+            shots[gate] = dict(status='missing' if requested else 'disabled', image_path=None)
+            if not requested or not photo:
+                continue
+            delay = out.timestamp_ms - photo.timestamp_ms
+            position = max(0., media_ms - delay)
+            timestamp = {'source':'unrecognized','value':None}
+            try:
+                original = cv2.imdecode(np.frombuffer(photo.jpeg, np.uint8), cv2.IMREAD_COLOR)
+                if original is None:
+                    raise ValueError('抓拍解码失败')
+            except (ValueError, cv2.error):
+                shots[gate]['status'] = 'failed'
+                continue
+            try:
+                timestamp.update(self.store.ocr.read(original, ocr_roi))
+            except Exception:
+                logger.warning('抓拍时间识别失败，改用系统时间')
+            overlay = parse_overlay_time(timestamp.get('value') or '')
+            if overlay:
+                # 优先用出口图上的时钟推算确认时间，保留每张照片自己的时间。
+                passed_at = overlay + timedelta(milliseconds=delay)
+                time_source = 'ocr'
+            elif not file_input:
                 timestamp.update(source='system_fallback',
-                    value=(confirmed-timedelta(milliseconds=delay)).isoformat(timespec='seconds'))
+                    value=(confirmed-timedelta(milliseconds=delay)).isoformat(timespec='milliseconds'))
+            decoded[gate] = (original,dict(timestamp=timestamp, media_ms=position,
+                                           video_seconds=position/1000 if file_input else None))
+
         date = passed_at.strftime('%Y-%m-%d')
         group = 'overspeed' if over else 'normal'
         folder = self.store.contained(f"vehicle_passages/{context['source_code']}/{date}/{group}")
         folder.mkdir(parents=True, exist_ok=True)
         name = f"{passed_at:%H-%M-%S}_ID{int(p.target_id)}_{p.speed_kmh:.2f}_{ident}"
         path = folder / (name+'.json')
-        jpg = folder / (name+'.jpg')
         delta = round(max(0.,p.speed_kmh-p.limit_kmh),2)
         label = f'区间 {p.speed_kmh:.2f} km/h · 限速 {p.limit_kmh:g}'
         if over:
             label += f' · 超 {delta:.2f} km/h'
-        marks = [vehicle(p.target_id,photo.box,photo.score,label,over)] if photo else []
-        evidence = out.model_copy(update=dict(annotations=marks,
-            alarms=[a for a in out.alarms if a.target_id == p.target_id],
-            timestamp_ms=out.timestamp_ms-delay, frame_id=photo.frame_id if photo else out.frame_id,
-            media_timestamp_ms=position))
-        status = 'missing' if requested else 'disabled'
-        if original is not None and requested:
-            tmp = jpg.with_suffix('.jpg.tmp')
-            try:
-                display = VideoDisplaySettings(confidence=False, ids=False,
-                    lineWidth=max(2,min(8,original.shape[1]/480)))
-                frame = AnnotationRenderer(display).render(original,[evidence])
-                ok, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY,config.imageQuality])
-                if not ok:
-                    raise ValueError('抓拍编码失败')
-                tmp.write_bytes(encoded.tobytes())
-                os.replace(tmp,jpg)
-                status = 'saved'
-            except Exception:
-                logger.exception('车辆照片保存失败')
-                status = 'failed'
-            finally:
-                tmp.unlink(missing_ok=True)
-        file_input = context['source_type']=='file'
-        record = dict(context, schema_version=1, id=ident, record_type='vehicle_passage',
-            increment_id=INCREMENT_ID, date=date, saved_at=occurred_at, timestamp=timestamp,
-            video_seconds=position/1000 if file_input else None, frame_id=evidence.frame_id,
+        for gate, (original,timing) in decoded.items():
+            shots[gate] = self._save_gate(path,gate,photos[gate],original,out,p,label,timing,config.imageQuality)
+        evidence = out.model_copy(update=dict(annotations=[], media_timestamp_ms=media_ms,
+            alarms=[a for a in out.alarms if a.target_id == p.target_id]))
+        record = dict(context, schema_version=2, id=ident, record_type='vehicle_passage',
+            increment_id=INCREMENT_ID, date=date, saved_at=occurred_at,
+            timestamp={'source':'system_fallback','value':occurred_at} if not file_input else {'source':'unrecognized','value':None},
+            video_seconds=media_ms/1000 if file_input else None, frame_id=out.frame_id,
             tag=f'{p.target_id}-{p.speed_kmh:.2f}kmh', categories=['overspeed'] if over else [],
             output=evidence.model_dump(mode='json'), non_violation_boxes=[],
-            photo_status=status, image_format='jpg', image_quality=config.imageQuality,
-            image_path=str(jpg.relative_to(self.store.root)) if status=='saved' else None,
+            photos=shots, image_format='jpg', image_quality=config.imageQuality,
             passage=dict(asdict(p), overspeed=over, excess_kmh=delta,
                 passed_at=passed_at.strftime('%Y-%m-%dT%H:%M:%S'), time_source=time_source,
                 confirmation_seconds=media_ms/1000 if file_input else None))
         with self.store.lock, self.store.connect() as db:
+            self._sync_photos(record,path)
             self.store.atomic_json(path, record)
             self.index(db, record, path)
         return record
 
-    def image(self, ident):
-        if not re.fullmatch('[0-9a-f]{32}',ident):
+    def image(self, ident, gate=None):
+        if not re.fullmatch('[0-9a-f]{32}',ident) or gate not in (None,'entry','exit'):
             raise KeyError(ident)
         with self.store.connect() as db:
-            row = db.execute("SELECT metadata_path FROM passages WHERE id=? AND photo_status='saved'",
+            row = db.execute("SELECT metadata_path,summary FROM passages WHERE id=? AND photo_status='saved'",
                              (ident,)).fetchone()
         if not row:
             raise KeyError(ident)
-        path = self.store.contained(self.store.contained(row[0]).with_suffix('.jpg'))
-        if not path.is_file():
-            raise FileNotFoundError()
-        return path
+        path = self.store.contained(row[0])
+        photos = json.loads(row['summary']).get('photos')
+        if photos:
+            for side in ((gate,) if gate else ('entry','exit')):
+                jpg = self.store.contained(self._path(path,side))
+                if photos[side]['status']=='saved' and jpg.is_file():
+                    return jpg
+        elif gate is None:
+            jpg = self.store.contained(path.with_suffix('.jpg'))
+            if jpg.is_file():
+                return jpg
+        raise FileNotFoundError()
 
     @staticmethod
     def filters(source='', start='', end='', status='', direction=''):

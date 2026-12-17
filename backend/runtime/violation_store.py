@@ -102,6 +102,20 @@ def crop_bounds(coordinates, shape):
     return left, top, right, bottom
 
 
+class ReviewConflict(Exception):
+    pass
+
+
+# 以证据 ID 关联复核结论。同一人两项均缺时，违规人数只增加一人。
+_REVIEW_SUMMARY = '''(
+    SELECT record_id, COUNT(*) AS reviewed,
+           SUM(no_helmet OR no_vest) AS confirmed,
+           SUM(no_helmet) AS helmets, SUM(no_vest) AS vests,
+           SUM(no_helmet AND no_vest) AS both
+    FROM feedback.person_reviews GROUP BY record_id
+) AS decisions'''
+
+
 class ViolationStore:
     def __init__(self, root, ocr=None):
         self.root = Path(root).resolve()
@@ -109,10 +123,29 @@ class ViolationStore:
         self.ocr = ocr or TimestampOCR()
         self.lock = threading.RLock()
         self.db = self.root / '.records.sqlite3'
-        with self.connect() as db:
+        self.review_db = self.contained('.attire-reviews.sqlite3')
+        with self.connect(reviews=True) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('''CREATE TABLE IF NOT EXISTS feedback.person_reviews (
+                record_id TEXT NOT NULL, person_index INTEGER NOT NULL,
+                no_helmet INTEGER NOT NULL CHECK(no_helmet IN (0,1)),
+                no_vest INTEGER NOT NULL CHECK(no_vest IN (0,1)),
+                revision INTEGER NOT NULL, reviewed_at TEXT NOT NULL,
+                PRIMARY KEY(record_id, person_index))''')
             db.execute('''CREATE TABLE IF NOT EXISTS records (
                 id TEXT PRIMARY KEY, source_code TEXT, source_name TEXT, date TEXT, increment_id TEXT,
-                saved_at TEXT, categories TEXT, metadata_path TEXT UNIQUE)''')
+                saved_at TEXT, categories TEXT, metadata_path TEXT UNIQUE, ppe_people INTEGER NOT NULL DEFAULT 0)''')
+            if 'ppe_people' not in {col['name'] for col in db.execute('PRAGMA table_info(records)')}:
+                # 升级已有索引。只在首次升级时读取旧着装证据，不改写 JSON。
+                db.execute('ALTER TABLE records ADD COLUMN ppe_people INTEGER NOT NULL DEFAULT 0')
+                rows = db.execute('SELECT id,metadata_path FROM records WHERE increment_id=?', (PPE,))
+                for row in rows:
+                    try:
+                        record = json.loads(self.contained(row['metadata_path']).read_text(encoding='utf-8'))
+                        count = self._ppe_people(record)
+                    except (OSError, ValueError, TypeError, KeyError):
+                        continue
+                    db.execute('UPDATE records SET ppe_people=? WHERE id=?', (count, row['id']))
             db.execute('CREATE INDEX IF NOT EXISTS records_filter ON records(source_code,date,increment_id,saved_at)')
             db.execute('''CREATE TABLE IF NOT EXISTS inspections (
                 id TEXT PRIMARY KEY, source_code TEXT, date TEXT, task_id TEXT, saved_at TEXT,
@@ -129,10 +162,13 @@ class ViolationStore:
             self.rebuild_index()
 
     @contextmanager
-    def connect(self):
+    def connect(self, *, reviews=False):
         db = sqlite3.connect(self.db, timeout=20)
         db.row_factory = sqlite3.Row
         try:
+            if reviews:
+                # 复核数据独立持久化，重建 .records.sqlite3 时仍可按证据 ID 关联。
+                db.execute('ATTACH DATABASE ? AS feedback', (str(self.review_db),))
             with db:
                 yield db
         finally:
@@ -144,13 +180,20 @@ class ViolationStore:
             raise ValueError('记录路径超出证据目录')
         return path
 
+    @staticmethod
+    def _ppe_people(record):
+        if record['increment_id'] != PPE:
+            return 0
+        return sum(_violation_box(PPE, box) for box in record['output']['annotations'])
+
     def index(self, db, record, path):
         # 旧索引带可空的 status 列，按列名写入即可同时兼容两种表结构。
         db.execute('''INSERT OR REPLACE INTO records
-            (id,source_code,source_name,date,increment_id,saved_at,categories,metadata_path)
-            VALUES (?,?,?,?,?,?,?,?)''',
+            (id,source_code,source_name,date,increment_id,saved_at,categories,metadata_path,ppe_people)
+            VALUES (?,?,?,?,?,?,?,?,?)''',
             (record['id'], record['source_code'], record['source_name'], record['date'], record['increment_id'],
-             record['saved_at'], json.dumps(record['categories']), str(path.relative_to(self.root))))
+             record['saved_at'], json.dumps(record['categories']), str(path.relative_to(self.root)),
+             self._ppe_people(record)))
         if record.get('inspection_summary'):
             self._index_inspection(db, record['inspection_summary'])
 
@@ -307,7 +350,7 @@ class ViolationStore:
             if hasattr(task, 'passage_writer') and task.passage_writer is None:
                 task.passage_writer = PassageWriter(self.passages, config.vehicleSpeed, source, request.input_id)
             for passage in out._passages:
-                job = dict(context=context, out=out, passage=passage, photo=out._captures.get(passage.target_id),
+                job = dict(context=context, out=out, passage=passage, photos=out._captures.get(passage.target_id, {}),
                            config=config.vehicleSpeed, media_ms=media_ms, occurred_at=occurred_at, ocr_roi=request.ocr_roi)
                 if getattr(task, 'passage_writer', None):
                     task.passage_writer.submit(job)
@@ -401,68 +444,129 @@ class ViolationStore:
         return records
 
     def get(self, record_id):
+        with self.lock, self.connect(reviews=True) as db:
+            db.execute('BEGIN')
+            return self._read_record(db, record_id)
+
+    def _read_record(self, db, record_id):
         if not re.fullmatch(r'[a-f0-9]{32}', record_id):
             raise KeyError('记录不存在')
-        with self.lock, self.connect() as db:
-            row = db.execute('SELECT metadata_path FROM records WHERE id=?',(record_id,)).fetchone()
-            if not row: raise KeyError('记录不存在')
-            path = self.contained(row['metadata_path'])
-            record = json.loads(path.read_text(encoding='utf-8'))
-            # 只投影历史记录的系统判定；不回写或改动原始证据。
-            record.pop('review', None)
-            output = record['output']
-            if record['increment_id'] == PPE:
-                if record.get('inspection_summary'):
-                    _inspection_view(record['inspection_summary'])
-                metrics = {m['key']: m for m in output.get('statistics', [])}
-                if 'unknown' in metrics and 'compliant' in metrics:
-                    metrics['compliant']['value'] += metrics.pop('unknown')['value']
-                    output['statistics'] = list(metrics.values())
-            if 'non_violation_boxes' not in record:
-                # 部分旧记录只保存了违规框，缺失坐标时不根据人数推测位置。
-                boxes = _non_violation_boxes(record['increment_id'], output['annotations'])
-                if boxes:
-                    record['non_violation_boxes'] = boxes
-            output['annotations'] = [box for box in output['annotations']
-                                     if _violation_box(record['increment_id'], box)]
-            if 'person_images' in record:
-                ids = {box['id'] for box in output['annotations']}
-                record['person_images'] = [img for img in record['person_images'] if img.get('annotation_id') in ids]
-            return record, path
+        row = db.execute('SELECT metadata_path FROM records WHERE id=?',(record_id,)).fetchone()
+        if not row: raise KeyError('记录不存在')
+        path = self.contained(row['metadata_path'])
+        record = json.loads(path.read_text(encoding='utf-8'))
+        # 忽略旧版整条记录的备注。人工结论只从逐人复核库读取。
+        if record['id'] != record_id:
+            raise KeyError('证据编号不匹配')
+        record.pop('review', None)
+        output = record['output']
+        if record['increment_id'] == PPE:
+            if record.get('inspection_summary'):
+                _inspection_view(record['inspection_summary'])
+            metrics = {m['key']: m for m in output.get('statistics', [])}
+            if 'unknown' in metrics and 'compliant' in metrics:
+                metrics['compliant']['value'] += metrics.pop('unknown')['value']
+                output['statistics'] = list(metrics.values())
+        if 'non_violation_boxes' not in record:
+            # 部分旧记录只保存了违规框，缺失坐标时不根据人数推测位置。
+            boxes = _non_violation_boxes(record['increment_id'], output['annotations'])
+            if boxes:
+                record['non_violation_boxes'] = boxes
+        output['annotations'] = [box for box in output['annotations']
+                                 if _violation_box(record['increment_id'], box)]
+        if 'person_images' in record:
+            ids = {box['id'] for box in output['annotations']}
+            record['person_images'] = [img for img in record['person_images'] if img.get('annotation_id') in ids]
+        if record['increment_id'] == PPE:
+            reviews = [None] * len(output['annotations'])
+            for row in db.execute('SELECT * FROM feedback.person_reviews WHERE record_id=?', (record_id,)):
+                index = row['person_index']
+                if 0 <= index < len(reviews):
+                    labels = [key for key in ('no_helmet', 'no_vest') if row[key]]
+                    reviews[index] = dict(labels=labels or ['compliant'], revision=row['revision'],
+                                          reviewed_at=row['reviewed_at'])
+            record.update(person_reviews=reviews, pending_people=reviews.count(None))
+        return record, path
 
-    def query(self, source='', date='', increment='', category='', page=1, page_size=30):
+    def review_person(self, record_id, index, labels, revision):
+        if (not labels or len(set(labels)) != len(labels)
+                or (labels != ['compliant'] and not set(labels) <= {'no_helmet', 'no_vest'})):
+            raise ValueError('请选择缺失装备或单独选择合规')
+        if type(revision) is not int or revision < 0:
+            raise ValueError('复核版本无效')
+        with self.lock, self.connect(reviews=True) as db:
+            # 同一证据目录可能由多个实例同时使用。先取写锁，再核对当前对象的版本。
+            db.execute('BEGIN IMMEDIATE')
+            record, _ = self._read_record(db, record_id)
+            if record['increment_id'] != PPE or not 0 <= index < len(record['person_reviews']):
+                raise KeyError('着装复核对象不存在')
+            existing = record['person_reviews'][index]
+            if revision != (existing['revision'] if existing else 0):
+                raise ReviewConflict('此人的复核结果已更新，请核对最新结果后再保存')
+            db.execute('''INSERT INTO feedback.person_reviews
+                (record_id,person_index,no_helmet,no_vest,revision,reviewed_at) VALUES (?,?,?,?,?,?)
+                ON CONFLICT(record_id,person_index) DO UPDATE SET
+                    no_helmet=excluded.no_helmet, no_vest=excluded.no_vest,
+                    revision=excluded.revision, reviewed_at=excluded.reviewed_at''',
+                (record_id, index, 'no_helmet' in labels, 'no_vest' in labels, revision + 1,
+                 datetime.now().astimezone().isoformat(timespec='seconds')))
+            return self._read_record(db, record_id)[0]
+
+    def query(self, source='', date='', increment='', category='', page=1, page_size=30, pending_only=False):
         clauses, params = [], []
         for column,value in [('source_code',source),('date',date),('increment_id',increment)]:
             if value: clauses.append(column+'=?'); params.append(value)
         if category:
             clauses.append('EXISTS (SELECT 1 FROM json_each(records.categories) WHERE value=?)'); params.append(category)
+        if pending_only:
+            clauses.append('ppe_people > COALESCE(reviewed,0)')
         where = (' WHERE '+' AND '.join(clauses)) if clauses else ''
-        with self.lock, self.connect() as db:
-            total = db.execute('SELECT COUNT(*) FROM records'+where, params).fetchone()[0]
-            rows = db.execute('SELECT id FROM records'+where+' ORDER BY saved_at DESC,id DESC LIMIT ? OFFSET ?',
+        matches = f'''FROM records LEFT JOIN {_REVIEW_SUMMARY} ON record_id=records.id {where}'''
+        with self.lock, self.connect(reviews=True) as db:
+            db.execute('BEGIN')
+            counts = db.execute(f'''SELECT COUNT(*) AS total,
+                COUNT(CASE WHEN ppe_people > COALESCE(reviewed,0) THEN 1 END) AS pending_records,
+                COALESCE(SUM(MAX(0,ppe_people-COALESCE(reviewed,0))),0) AS pending_people
+                {matches}''', params).fetchone()
+            rows = db.execute(f'SELECT id {matches} ORDER BY saved_at DESC,id DESC LIMIT ? OFFSET ?',
                 [*params,page_size,(page-1)*page_size]).fetchall()
-            items = [self.get(row['id'])[0] for row in rows]
-        return {'items':items,'total':total,'page':page,'page_size':page_size}
+            items = [self._read_record(db, row['id'])[0] for row in rows]
+        return {'items':items, **dict(counts), 'page':page, 'page_size':page_size}
 
     def inspections(self, source='', date='', task_id='', page=1, page_size=30):
-        """仅统计已完成的着装检测人次。保留未完成的记录，但不计入人数和发现违规的检测次数。"""
+        """未复核的初筛对象单列。行与跨页汇总使用同一查询，原始检测摘要保持不变。"""
         filters = {k:v for k,v in (('source_code', source), ('date', date), ('task_id', task_id)) if v}
         where = ' WHERE ' + ' AND '.join(k+'=?' for k in filters) if filters else ''
         params = list(filters.values())
-        # 聚合覆盖所有匹配页。旧记录可能含有上轮缓存，未完成的检测不计入人次。
-        sums = ','.join(
-            f"COALESCE(SUM(CASE WHEN completed THEN json_extract(summary,'$.statistics.{k}') END),0) AS {k}"
-            for k in (*COUNTS, 'unknown'))
-        with self.lock, self.connect() as db:
-            totals = dict(db.execute(f"""SELECT count(*) AS total, COALESCE(SUM(completed),0) AS completed,
-                COUNT(CASE WHEN completed AND json_extract(summary,'$.statistics.improper_attire') > 0 THEN 1 END) AS violating_inspections,
-                {sums} FROM inspections{where}""", params).fetchone())
-            _merge_unknown(totals)
+        # 总数减去初筛违规人数即原合规人数，其中包含旧版的 unknown。
+        history = f'''WITH history AS (
+            SELECT id, saved_at, completed, summary,
+                json_extract(summary,'$.statistics.total_people') AS total_people,
+                json_extract(summary,'$.statistics.total_people')
+                    - json_extract(summary,'$.statistics.improper_attire')
+                    + COALESCE(reviewed-confirmed,0) AS compliant,
+                COALESCE(confirmed,0) AS improper_attire, COALESCE(helmets,0) AS no_helmet,
+                COALESCE(vests,0) AS no_vest, COALESCE(both,0) AS both_missing,
+                MAX(0,json_extract(summary,'$.statistics.improper_attire') - COALESCE(reviewed,0)) AS pending_people
+            FROM inspections LEFT JOIN {_REVIEW_SUMMARY}
+                ON record_id=json_extract(summary,'$.violation_id') {where}
+        )'''
+        keys = (*COUNTS, 'pending_people')
+        sums = ','.join(f'COALESCE(SUM(CASE WHEN completed THEN {key} END),0) AS {key}' for key in keys)
+        with self.lock, self.connect(reviews=True) as db:
+            db.execute('BEGIN')
+            totals = dict(db.execute(history + f'''SELECT COUNT(*) AS total, COALESCE(SUM(completed),0) AS completed,
+                COUNT(CASE WHEN completed AND improper_attire>0 THEN 1 END) AS violating_inspections,
+                COUNT(CASE WHEN completed AND pending_people>0 THEN 1 END) AS pending_records,
+                {sums} FROM history''', params).fetchone())
             total = totals.pop('total')
             totals['incomplete'] = total - totals['completed']
-            items = [_inspection_view(json.loads(r[0])) for r in db.execute(
-                f'SELECT summary FROM inspections{where} ORDER BY saved_at DESC,id DESC LIMIT ? OFFSET ?',
-                [*params,page_size,(page-1)*page_size])]
+            items = []
+            for row in db.execute(history + 'SELECT * FROM history ORDER BY saved_at DESC,id DESC LIMIT ? OFFSET ?',
+                                  [*params,page_size,(page-1)*page_size]):
+                item = json.loads(row['summary'])
+                item['statistics'] = {key: row[key] for key in keys} if row['completed'] else None
+                items.append(item)
         return {'items':items,'total':total,'page':page,'page_size':page_size,'totals':totals}
 
     def options(self):

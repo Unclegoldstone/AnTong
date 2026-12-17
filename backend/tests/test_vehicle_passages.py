@@ -78,10 +78,30 @@ class PassageTests(TestCase):
         self.assertEqual(violation['image_quality'],84)
         self.assertEqual(self.client.get('/api/v1/violations/'+violation['id']+'/image').content,
                          self.archive.image(violation['id']).read_bytes())
-        self.assertEqual(len(list(self.root.rglob('*.jpg'))),2)
+        self.assertEqual(len(list(self.root.rglob('*.jpg'))),4)
+        for row,reverse in [(normal,True),(violation,False)]:
+            images = []
+            for gate,frame_id in [('entry',4),('exit',60)]:
+                item = row['photos'][gate]
+                self.assertEqual(item['status'],'saved')
+                self.assertEqual(item['frame_id'],frame_id)
+                url = self.url+'/'+row['id']+'/image?gate='+gate
+                response = self.client.get(url+'&download=true')
+                self.assertEqual(response.status_code,200)
+                self.assertIn('_'+gate+'.jpg',response.headers['content-disposition'])
+                images.append(response.content)
+                if not reverse:
+                    self.assertEqual(response.content,(self.store.root/item['image_path']).read_bytes())
+                    self.assertIn('入口' if gate=='entry' else '出口',item['annotation']['label'])
+            self.assertNotEqual(*images)
+            self.assertLess(row['photos']['entry']['video_seconds'],row['photos']['exit']['video_seconds'])
+        self.assertEqual(self.client.get(url.replace('gate=exit','gate=other')).status_code,422)
         csv_data = self.client.get(self.url+'/export.csv',params=query).content.decode('utf-8-sig')
         header,row = list(csv.reader(StringIO(csv_data)))
         self.assertEqual(row[0],normal['id'])
+        self.assertIn('入口视频位置(秒)',header)
+        self.assertAlmostEqual(float(row[-3]),.24)
+        self.assertAlmostEqual(float(row[-1]),3.6)
         self.assertEqual(row[2],"'=Station")
         self.assertEqual(self.client.get(self.url,params=dict(start=query['end'],end=query['start'])).status_code,422)
         self.assertEqual(self.client.get(self.url,params=dict(direction='bad')).status_code,422)
@@ -100,7 +120,7 @@ class PassageTests(TestCase):
         self.drive(enabled=False)
         rows = self.archive.query({})['items']
         self.assertCountEqual([r['photo_status'] for r in rows],['disabled','saved','disabled'])
-        self.assertEqual(len(list(self.root.rglob('*.jpg'))),1)
+        self.assertEqual(len(list(self.root.rglob('*.jpg'))),2)
         self.assertEqual(self.store.query()['total'],2)
 
     def test_cleaner_runs_only_on_enabled_analysis(self):
@@ -117,6 +137,39 @@ class PassageTests(TestCase):
             cleanup.assert_called_once()
             self.assertEqual(cleanup.call_args.args[:2],('north','cameraA'))
 
+    def test_legacy_single_image_and_rebuild(self):
+        self.drive()
+        data, path = self.store.get(self.store.query()['items'][0]['id'])
+        photos = data.pop('photos')
+        jpg = path.with_suffix('.jpg')
+        (self.store.root/photos['entry']['image_path']).rename(jpg)
+        (self.store.root/photos['exit']['image_path']).unlink()
+        data.update(schema_version=1,image_path=str(jpg.relative_to(self.store.root)))
+        self.store.atomic_json(path,data)
+        self.store.db.unlink()
+        rebuilt = ViolationStore(self.store.root)
+        row, = rebuilt.passages.query({})['items']
+        self.assertNotIn('photos',row)
+        self.assertEqual(rebuilt.passages.image(row['id']),jpg)
+        self.manager.evidence = rebuilt
+        url = self.url+'/'+row['id']+'/image'
+        self.assertEqual(self.client.get(url).content,jpg.read_bytes())
+        for gate in ('entry','exit'):
+            self.assertEqual(self.client.get(url+'?gate='+gate).status_code,404)
+        rebuilt.passages.expire('north','test',datetime.fromisoformat('2099-01-01T00:00:00+08:00'))
+        self.assertFalse(jpg.exists())
+
+    def test_partial_rebuild_preserves_remaining_gate(self):
+        self.drive()
+        row, = self.archive.query({})['items']
+        self.archive.image(row['id'],'entry').unlink()
+        self.store.db.unlink()
+        rebuilt = ViolationStore(self.store.root)
+        row, = rebuilt.passages.query({})['items']
+        self.assertEqual(row['photos']['entry']['status'],'missing')
+        self.assertEqual(row['photos']['exit']['status'],'saved')
+        self.assertEqual(rebuilt.passages.image(row['id']),rebuilt.passages.image(row['id'],'exit'))
+
     def test_retention_and_rebuild(self):
         self.drive()
         self.drive(reference='other',speed=28)
@@ -124,10 +177,12 @@ class PassageTests(TestCase):
         self.archive.expire('north','test',datetime.fromisoformat('2000-01-01T00:00:00+08:00'))
         self.assertTrue(self.archive.image(row['id']).exists())
         self.archive.expire('north','test',datetime.fromisoformat('2099-01-01T00:00:00+08:00'))
-        self.assertEqual(len(list(self.root.rglob('*.jpg'))),1)
+        self.assertEqual(len(list(self.root.rglob('*.jpg'))),2)
         self.assertEqual(self.client.get(self.url+'/'+row['id']+'/image').status_code,404)
         self.store.db.unlink()
         rebuilt = ViolationStore(self.store.root)
         self.assertEqual(rebuilt.passages.query({})['totals']['total'],2)
         self.assertEqual(rebuilt.query()['items'][0]['photo_status'],'expired')
         self.assertIsNone(rebuilt.query()['items'][0]['image_path'])
+        self.assertTrue(all(p['status']=='expired' and p['image_path'] is None
+                            for p in rebuilt.query()['items'][0]['photos'].values()))

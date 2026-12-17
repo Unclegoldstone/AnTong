@@ -1,17 +1,22 @@
+import sqlite3
+from typing import Literal
+
 import cv2
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 from runtime.manager import manager
-from runtime.violation_store import crop_bounds
+from runtime.violation_store import ReviewConflict, crop_bounds
 
 router = APIRouter(prefix='/api/v1/violations', tags=['违规记录'])
 
 
 @router.get('')
 def records(source: str='', date: str='', increment: str='', category: str='',
-            page: int=Query(default=1,ge=1), page_size: int=Query(default=30,ge=1,le=100)):
-    return manager.evidence.query(source,date,increment,category,page,page_size)
+            page: int=Query(default=1,ge=1), page_size: int=Query(default=30,ge=1,le=100),
+            pending_only: bool=False):
+    return manager.evidence.query(source,date,increment,category,page,page_size,pending_only=pending_only)
 
 
 @router.get('/options')
@@ -64,7 +69,7 @@ def image(record_id: str):
 @router.get('/{record_id}/metadata')
 def metadata(record_id: str):
     record, _ = load(record_id)
-    # 历史 JSON 可能有人工备注，下载与详情返回相同的系统判定。
+    # 导出同时保留系统初筛结果和逐人复核结论。
     return JSONResponse(record, headers={'Content-Disposition':f'attachment; filename="{record_id}.json"'})
 
 
@@ -72,6 +77,26 @@ def metadata(record_id: str):
 def overview(record_id: str):
     record, _ = load(record_id)
     return _image_file(_image_path(record.get('overview_path'), ('.jpg',)))
+
+
+class PersonReview(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    labels: list[Literal['no_helmet', 'no_vest', 'compliant']] = Field(min_length=1, max_length=2)
+    revision: int = Field(ge=0)
+
+
+@router.put('/{record_id}/people/{index}/review')
+def review_person(record_id: str, index: int, review: PersonReview):
+    try:
+        return manager.evidence.review_person(record_id, index, review.labels, review.revision)
+    except (KeyError, FileNotFoundError):
+        raise HTTPException(404, '着装复核对象不存在')
+    except ReviewConflict as exc:
+        raise HTTPException(409, str(exc))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    except (sqlite3.Error, OSError):
+        raise HTTPException(503, '复核结果保存失败，请刷新后重试')
 
 
 @router.get('/{record_id}/people/{index}')

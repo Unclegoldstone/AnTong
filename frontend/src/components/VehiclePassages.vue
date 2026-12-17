@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ArrowDownToLine, ChevronLeft, ChevronRight, RefreshCw, X } from 'lucide-vue-next'
 import { api } from '../api'
+import GatePhotos from './GatePhotos.vue'
 import type { PassageFilters, PassagePage, PassageRow } from '../types'
 
 const props = defineProps<{ baseUrl: string }>()
@@ -93,7 +94,9 @@ onMounted(() => load())
             <td><strong :class="r.overspeed ? 'over' : 'normal'">{{ r.speed_kmh.toFixed(2) }} km/h</strong></td>
             <td>{{ r.limit_kmh }} km/h</td><td>{{ r.overspeed ? '+' + r.excess_kmh.toFixed(2) + ' km/h' : '—' }}</td>
             <td><span class="state" :class="r.overspeed ? 'over' : 'normal'">{{ r.overspeed ? '超速' : '正常' }}</span></td>
-            <td><template v-if="r.photo_status === 'saved'">
+            <td><button v-if="r.photos && r.photo_status === 'saved'" class="text-button" @click="view(r)">
+              {{ r.photos.entry.status === 'saved' && r.photos.exit.status === 'saved' ? '入口 / 出口' : '查看照片（缺一张）' }}
+            </button><template v-else-if="r.photo_status === 'saved'">
               <button class="text-button" @click="view(r)">查看照片</button>
               <a :href="api.passageImage(baseUrl,r.id,true)" aria-label="下载照片" title="下载照片"><ArrowDownToLine :size="15"/></a>
             </template><small v-else>{{ unavailable[r.photo_status] }}</small></td>
@@ -113,12 +116,13 @@ onMounted(() => load())
           <h2>{{ selected.source_name }} · 车辆 #{{ selected.target_id }} · {{ selected.speed_kmh.toFixed(2) }} km/h</h2>
           <button class="icon-button" aria-label="关闭照片" @click="photo?.close()"><X :size="18"/></button>
         </div>
-        <p v-if="photoError" role="alert">照片不存在或已清理，请刷新记录。</p>
+        <GatePhotos v-if="selected.photos" :key="selected.id" :base-url="baseUrl" :record-id="selected.id" :photos="selected.photos" />
+        <p v-else-if="photoError" role="alert">照片不存在或已清理，请刷新记录。</p>
         <a v-else :href="api.passageImage(baseUrl,selected.id)" target="_blank" rel="noreferrer">
           <img :src="api.passageImage(baseUrl,selected.id)" alt="车辆通行抓拍，点击查看原尺寸" @error="photoError=true"/>
         </a>
         <header><span>{{ selected.passed_at.replace('T',' ') }} · {{ direction(selected) }}</span>
-          <a v-if="!photoError" class="secondary-button" :href="api.passageImage(baseUrl,selected.id,true)"><ArrowDownToLine :size="15"/>下载照片</a>
+          <a v-if="!selected.photos && !photoError" class="secondary-button" :href="api.passageImage(baseUrl,selected.id,true)"><ArrowDownToLine :size="15"/>下载照片</a>
         </header>
       </template>
     </dialog>

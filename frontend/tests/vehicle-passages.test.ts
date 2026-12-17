@@ -28,4 +28,6 @@ test('通行列表与 CSV 使用相同筛选，图片下载指向相同记录', 
   assert.deepEqual(Object.fromEntries(new URL(target).searchParams),{...f,page:'2'})
   assert.deepEqual(Object.fromEntries(new URL(api.passageCsv(base,f)).searchParams),f)
   assert.equal(api.passageImage(base,'id',true),api.passageImage(base,'id')+'?download=true')
+  assert.equal(api.passageImage(base,'id',false,'entry'),api.passageImage(base,'id')+'?gate=entry')
+  assert.equal(api.passageImage(base,'id',true,'exit'),api.passageImage(base,'id')+'?gate=exit&download=true')
 })

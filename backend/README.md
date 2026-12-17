@@ -1,6 +1,6 @@
 # 安瞳后端 · 增量服务
 
-增量 1 按周期采样，在短窗口内关联人员并分别核实安全帽和反光背心。以最后一张采样图中的人员为准，确认任意一项缺失即计违规。其余人员按合规统计，包括穿戴证据不足者。参数、统计口径与模型来源见[增量 1 说明](increments/increment_001_ppe/README.md)。
+增量 1 按周期采样，在短窗口内关联人员并分别核实安全帽和反光背心。以最后一张采样图中的人员为准，算法确认任意一项缺失即标为初筛违规。其余人员按合规统计，包括穿戴证据不足者。参数、统计口径与模型来源见[增量 1 说明](increments/increment_001_ppe/README.md)。
 
 创建任务时设置 `collect_training_data: true` 可采集增量 1 实际推理的整帧图片和预测 JSON。此功能默认关闭，独立于 `record_violations`。用法、接口及坐标定义见[采集说明](../docs/training-capture.md)。
 
@@ -51,7 +51,8 @@ python main.py
 | GET /api/v1/tasks/{id}/result | 任务快照和最近输出 |
 | POST /api/v1/tasks/{id}/stop | 请求停止 |
 | GET /api/v1/violations/inspections | 分页查询增量 1 着装检测记录及所有匹配记录的汇总 |
-| GET /api/v1/violations | 查询系统判定的违规记录 |
+| GET /api/v1/violations | 查询初筛记录和待复核条数、人次，可用 `pending_only=true` 筛出待复核记录 |
+| PUT /api/v1/violations/{id}/people/{index}/review | 逐人保存增量 1 的人工复核结论 |
 | WS /api/v1/tasks/{id}/stream | 先发送 task 状态，再订阅最新 JPEG/输出及控制。ACK 不影响后台分析 |
 
 浏览器本机摄像头已支持实时推理：左侧“检测本机摄像头”授权、选设备预览，再开始分析。网络摄像头可直接填写完整 RTSP URL，由后端通过 TCP 取流。局域网自动扫描尚未接入。本机摄像头仍依赖浏览器供帧，因此刷新或关闭页面会结束该类任务。
@@ -77,7 +78,7 @@ python -m unittest discover -s tests -v
 
 POST tasks 使用 source_type=camera、source_id=local-<deviceId>。连接原 stream WebSocket 后，发送 `{type: "camera_frame", frame_id: 0, timestamp_ms: 0, image_base64: "JPEG base64"}`。编号从 0 连续递增，时间使用任务启动后的单调毫秒时间。后端返回与录像相同的 JPEG + statistics + annotations。前端解码显示后才采集下一帧。摄像头不发送额外 ACK，下一帧即为确认。最大图像输入 1080p，前端采集缩放到不超过 1280×720。
 
-本节仅适用于浏览器本机摄像头，不适用于后端 RTSP 取流。实时任务 total_frames=0 表示无限直播。不会以 EOF 判定结束。暂停允许当前在途帧完成，然后停止采集。恢复后读取最新画面，不回放积压帧。停止发送 `{type: "stop"}`，结束时释放会话并关闭增量2的活动事件。点击“关闭摄像头”、切换到不再分析的输入源或退出页面会释放设备。模型共享、输入源会话独立。启用自动保存时也会保存增量 1 的着装检测记录和已确认违规的现场图片。
+本节仅适用于浏览器本机摄像头，不适用于后端 RTSP 取流。实时任务 total_frames=0 表示无限直播。不会以 EOF 判定结束。暂停允许当前在途帧完成，然后停止采集。恢复后读取最新画面，不回放积压帧。停止发送 `{type: "stop"}`，结束时释放会话并关闭增量2的活动事件。点击“关闭摄像头”、切换到不再分析的输入源或退出页面会释放设备。模型共享、输入源会话独立。启用自动保存时也会保存增量 1 的着装检测记录和初筛发现违规的现场图片。
 
 ## 算法参数与标记显示
 
@@ -115,13 +116,13 @@ A 栏支持独立输入源实例的添加、编辑、删除与内容绑定，同
 }
 ```
 
-分析任务设置 `record_violations=true`。默认保存到 `outputs/bads/vehicle_passages/<源编号>/<通行日期>/<normal 或 overspeed>/`。抓拍模式 `all`、`overspeed`、`none` 分别表示全部、仅超速、只存数据。质量范围 1～100，保留天数 1～3650，清理默认关闭。通行与超速索引共享同一份 JSON 与 JPG。
+分析任务设置 `record_violations=true`。默认保存到 `outputs/bads/vehicle_passages/<源编号>/<通行日期>/<normal 或 overspeed>/`。抓拍模式 `all`、`overspeed`、`none` 分别表示全部、仅超速、只存数据。质量范围 1～100，保留天数 1～3650，清理默认关闭。通行与超速索引共享一份 JSON 及入口、出口两张 JPG，文件名分别以 `_entry.jpg`、`_exit.jpg` 结尾。
 
 - `GET /api/v1/vehicle-passages` 支持 source、start、end（现场本地时间）、status（normal / overspeed）、direction（near_to_far / far_to_near）、page、page_size。返回分页和全量匹配统计。
 - `GET /api/v1/vehicle-passages/export.csv` 使用相同筛选条件导出全部匹配记录。
-- `GET /api/v1/vehicle-passages/{id}/image` 查看照片，加 `?download=true` 下载。照片未保存或已清理返回 404。
+- `GET /api/v1/vehicle-passages/{id}/image` 可用 `?gate=entry` 或 `?gate=exit` 分别查看两端，加 `&download=true` 下载。省略 gate 时返回默认照片，兼容旧单图。照片未保存或已清理返回 404。
 
-超速仍可按 `category=overspeed` 查询。记录的帧号和视频时间对应抓拍帧，内嵌告警的时间对应确认帧。告警包含 `section_speed_kmh`、`speed_limit_kmh`、`excess_kmh`、`section_distance_m`、`section_time_s`。关闭保存仍可实时查看告警。导出视频不重复保存照片。
+超速仍可按 `category=overspeed` 查询。`photos.entry` 与 `photos.exit` 分别记录抓拍状态、帧号、时间及视频位置。顶层保留默认照片字段，内嵌告警时间对应确认帧。告警包含 `section_speed_kmh`、`speed_limit_kmh`、`excess_kmh`、`section_distance_m`、`section_time_s`。关闭保存仍可实时查看告警。导出视频不重复保存照片。
 
 ## 增量 1 着装检测记录与违规记录
 
@@ -129,4 +130,6 @@ A 栏支持独立输入源实例的添加、编辑、删除与内容绑定，同
 
 默认目录为项目根目录 `outputs/bads/`，可通过全局设置更改。无违规和未完成的检测记录按输入源和系统保存日期合并到 `源编号/保存日期/inspections/history.jsonl`，每轮追加一行。重建索引时也会读取旧的单条着装检测记录 JSON。有违规时，每轮向 `源编号/证据日期/increment_001_ppe/` 写入一套末帧原图、标注全景、各违规人员裁剪图及含 `inspection_summary` 的 JSON。违规图片优先使用 RapidOCR 识别的画面时间。无法识别时录像归入 `unknown_date` 并保留视频时间位置，摄像头使用系统时间。
 
-“违规记录”展示违规帧和对应对象截图。“着装检测记录”展示各轮统计。`GET /api/v1/violations/inspections` 支持 `source`（源编号）、`date`（保存日期）、`task_id`、`page`、`page_size`。汇总覆盖全部匹配页，未完成的记录单列，不计入总人次及违规人次。相同人员在不同轮次中重复出现时分别计数。
+“违规记录”保留初筛画面和人员截图。“着装检测记录”中，算法初筛违规对象先计为待复核，保存后按人工结论计入合规或违规。人工结论独立保存在证据目录的 `.attire-reviews.sqlite3`。备份或迁移时先停后端，再完整复制证据目录。请求格式和统计规则见[逐人复核着装](../docs/violation-records.md#逐人复核着装)。
+
+`GET /api/v1/violations/inspections` 支持 `source`（源编号）、`date`（保存日期）、`task_id`、`page`、`page_size`。汇总覆盖全部匹配页，未完成的记录单列，不计入总人次及违规人次。相同人员在不同轮次中重复出现时分别计数。

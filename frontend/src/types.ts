@@ -329,7 +329,14 @@ export interface FramePacket {
   output: IncrementOutput
 }
 
+export type ReviewLabel = 'no_helmet' | 'no_vest' | 'compliant'
+export interface PersonReview {
+  labels: ReviewLabel[]
+  revision: number
+  reviewed_at: string
+}
 export interface InspectionCounts {
+  pending_people: number
   total_people: number
   compliant: number
   improper_attire: number
@@ -355,18 +362,28 @@ export interface InspectionPage {
   total: number
   page: number
   page_size: number
-  totals: InspectionCounts & { completed: number; incomplete: number; violating_inspections: number }
+  totals: InspectionCounts & { pending_records: number; completed: number; incomplete: number; violating_inspections: number }
 }
 export interface PassageFilters {
   source: string; start: string; end: string; status: string; direction: string
 }
+export type PassageGate = 'entry' | 'exit'
+export interface GatePhoto {
+  status: 'saved' | 'disabled' | 'expired' | 'missing' | 'failed'
+  timestamp?: { value?: string | null } | null
+  frame_id?: number | null
+  timestamp_ms?: number | null
+  video_seconds?: number | null
+}
+export type PassagePhotos = Record<PassageGate, GatePhoto>
 export interface PassageRow {
+  photos?: PassagePhotos
   id: string; source_code: string; source_name: string; target_id: string
   passed_at: string; time_source: 'ocr' | 'system'; confirmation_seconds: number | null
   video_seconds: number | null; direction: 'near_to_far' | 'far_to_near'
   distance_m: number; elapsed_s: number; speed_kmh: number; limit_kmh: number
   overspeed: boolean; excess_kmh: number
-  photo_status: 'saved' | 'disabled' | 'expired' | 'missing' | 'failed'
+  photo_status: GatePhoto['status']
 }
 export interface PassagePage {
   items: PassageRow[]; page: number; page_size: number
@@ -374,7 +391,10 @@ export interface PassagePage {
   totals: { total: number; normal: number; overspeed: number; average: number | null; maximum: number | null; rate: number }
 }
 export interface ViolationRecord {
-  passage?: Pick<PassageRow, 'speed_kmh' | 'limit_kmh' | 'excess_kmh'>
+  person_reviews?: (PersonReview | null)[]
+  pending_people?: number
+  photos?: PassagePhotos
+  passage?: Pick<PassageRow, 'passed_at' | 'speed_kmh' | 'limit_kmh' | 'excess_kmh'>
   photo_status?: PassageRow['photo_status']
   // Full-frame overlay only. The indexed person crops refer to output.annotations.
   non_violation_boxes?: Box[]

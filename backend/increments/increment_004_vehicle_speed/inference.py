@@ -1,5 +1,6 @@
 """四点道路标定和双向区间测速。模型共享，跟踪、计时和待确认照片按任务隔离。"""
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 from threading import Lock
@@ -26,7 +27,57 @@ class Capture:
     frame_id: int
     box: tuple
     score: float
-    rank: int
+
+
+@dataclass
+class Observation:
+    frame: np.ndarray
+    timestamp_ms: float
+    frame_id: int
+    box: tuple
+    score: float
+    y: float
+
+    def capture(self, encoded):
+        # 一帧可能有多车过线，同一帧的原图只压缩一次。
+        if self.frame_id not in encoded:
+            ok, data = cv2.imencode('.jpg', self.frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            if not ok:
+                raise ValueError('计时线抓拍编码失败')
+            encoded[self.frame_id] = data.tobytes()
+        return Capture(encoded[self.frame_id], self.timestamp_ms, self.frame_id, self.box, self.score)
+
+
+@dataclass
+class GateBuffer:
+    # 过线确认使用三帧中值，可能比真实过线晚一帧。只短暂保留靠近计时线的原始观测。
+    recent: deque = field(default_factory=lambda: deque(maxlen=3))
+    entry: Capture | None = None
+
+    def update(self, p, old_entry, now_ms, encoded):
+        if p.entry != old_entry:
+            self.entry = None
+        if not p.entry:
+            return {}
+        first, start = p.entry
+        last = p.far if first == p.near else p.near
+        start *= 1000
+        finish = start + p.elapsed * 1000 if p.elapsed is not None else now_ms
+        # 仅选区间内的真实帧。数值容差用于恰落在蓝线上的投影点。
+        valid = [r for r in self.recent if start - .01 <= r.timestamp_ms <= finish + .01]
+        if self.entry is None:
+            for r in valid:
+                if abs(r.y-first) < abs(r.y-last) and r.timestamp_ms-start <= 650:
+                    self.entry = r.capture(encoded)
+                    break
+        if p.average is None:
+            return {}
+        result = {'entry': self.entry} if self.entry else {}
+        for r in reversed(valid):
+            if abs(r.y-last) < abs(r.y-first) and finish-r.timestamp_ms <= 650:
+                result['exit'] = r.capture(encoded)
+                break
+        return result
 
 
 @dataclass(frozen=True)
@@ -47,7 +98,7 @@ class CompletedPassage:
 class SpeedOutput(IncrementOutput):
     _passages: list[CompletedPassage] = PrivateAttr(default_factory=list)
     # 图片只交给本帧的本地证据存储，不进入 API、日志和视频标记。
-    _captures: dict[str, Capture] = PrivateAttr(default_factory=dict)
+    _captures: dict[str, dict[str, Capture]] = PrivateAttr(default_factory=dict)
 
 
 def zone(key, points, color, label=''):
@@ -110,21 +161,20 @@ class VehicleSpeedDetector:
                 frame_id=frame_id, timestamp_ms=timestamp_ms, annotations=list(session.shapes), statistics=[])
             cropped, (left, top, _, _) = crop_roi(frame, session.roi)
             rows = self.predict(cropped, session, threshold)
-            self._measure(frame, session, output, rows, left, top, cropped.shape[:2])
+            self._measure(frame, session, output, rows, left, top)
             return output
 
-    def _measure(self, frame, s, out, rows, left, top, crop_shape):
+    def _measure(self, frame, s, out, rows, left, top):
         now, limit = out.timestamp_ms / 1000, s.road.maxSpeed
         h, w = frame.shape[:2]
-        seen, boxes, jpeg = set(), [], None
-        rows = list(rows)
-        real_boxes = [clip(((left+x1)/w, (top+y1)/h, (left+x2)/w, (top+y2)/h))
-                      for x1, y1, x2, y2, *_ in rows]
+        seen, boxes, encoded = set(), [], {}
+        snapshot = None
         for tid, estimator in list(s.tracks.items()):
             if now - estimator.last_seen > max(1.5, estimator.max_gap):
                 del s.tracks[tid]
                 s.captures.pop(tid, None)
-        for (x1, y1, x2, y2, track_id, score, *_), box in zip(rows, real_boxes):
+        for x1, y1, x2, y2, track_id, score, *_ in rows:
+            box = clip(((left+x1)/w, (top+y1)/h, (left+x2)/w, (top+y2)/h))
             tid = int(track_id)
             seen.add(tid)
             foot = ((box[0]+box[2])/2, box[3])
@@ -142,22 +192,20 @@ class VehicleSpeedDetector:
             pending = p.average is None
             entry = p.entry
             speed = track.update(now, y) if now != track.last_seen else None
-            if entry != p.entry and tid in s.captures and (
-                    p.entry is None or s.captures[tid].timestamp_ms <= p.entry[1] * 1000):
-                s.captures.pop(tid, None)
-            # 真实帧按居中程度、边缘截断、遮挡和置信度分档。同帧共享一次编码。
-            if s.record and s.road.captureMode != 'none' and p.average is None and p.near < y < p.far:
-                center = 2 * min(y-p.near, p.far-y) / (p.far-p.near)
-                overlap = max((box_iou(box, other) for other in real_boxes if other is not box), default=0.)
-                intact = x1 > 1 and y1 > 1 and x2 < crop_shape[1]-1 and y2 < crop_shape[0]-1
-                rank = int(8*center + 3*float(score) + 3*intact - 5*overlap)
-                if tid not in s.captures or rank > s.captures[tid].rank:
-                    if jpeg is None:
-                        ok, data = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                        if not ok:
-                            raise ValueError('区间内抓拍编码失败')
-                        jpeg = data.tobytes()
-                    s.captures[tid] = Capture(jpeg, out.timestamp_ms, out.frame_id, box, float(score), rank)
+            photos = {}
+            if s.record and s.road.captureMode != 'none' and pending:
+                if tid not in s.captures:
+                    s.captures[tid] = GateBuffer()
+                cache = s.captures[tid]
+                while cache.recent and out.timestamp_ms - cache.recent[0].timestamp_ms > 1300:
+                    cache.recent.popleft()
+                # 原帧仅在计时线内侧的四分之一区间缓存，每帧所有目标共用一份。
+                if (p.near - 1e-5 <= y <= p.far + 1e-5
+                        and min(y-p.near, p.far-y) <= (p.far-p.near)/4):
+                    if snapshot is None:
+                        snapshot = frame.copy()
+                    cache.recent.append(Observation(snapshot, out.timestamp_ms, out.frame_id, box, float(score), y))
+                photos = cache.update(p, entry, out.timestamp_ms, encoded)
             avg = round(p.average, 2) if p.average is not None else None
             over = avg is not None and avg > limit
             label = '测速中' if speed is None else f'估速 {speed:.1f} km/h'
@@ -167,14 +215,13 @@ class VehicleSpeedDetector:
                     label += f' · 超 {avg-limit:.2f} km/h'
                 if pending:
                     s.count += 1
-                    photo = s.captures.pop(tid, None)
+                    s.captures.pop(tid, None)
                     if s.record:
                         out._passages.append(CompletedPassage(str(tid),
                             'near_to_far' if p.entry[0] == p.near else 'far_to_near',
                             avg, limit, p.far-p.near, p.elapsed, p.entry[1]*1000))
-                        if (photo and (over or s.road.captureMode == 'all')
-                                and p.entry[1]*1000 < photo.timestamp_ms < (p.entry[1]+p.elapsed)*1000):
-                            out._captures[str(tid)] = photo
+                        if photos and (over or s.road.captureMode == 'all'):
+                            out._captures[str(tid)] = photos
                     if over:
                         s.total += 1
                         out.alarms.append(AlarmRecord(id=f'{out.task_id}-speed-{s.total}', kind='overspeed',

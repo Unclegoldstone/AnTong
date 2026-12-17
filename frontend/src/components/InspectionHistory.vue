@@ -12,23 +12,27 @@ const pages = computed(() => Math.max(1, Math.ceil((result.value?.total || 0) / 
 const busy = ref(false)
 const error = ref('')
 const columns = {
-  total_people: '总人数', compliant: '合规', improper_attire: '违规',
-  no_helmet: '未戴安全帽', no_vest: '未穿背心', both_missing: '两项均缺',
+  total_people: '总人数', pending_people: '待复核', compliant: '合规', improper_attire: '确认违规',
+  no_helmet: '未佩戴安全帽', no_vest: '未穿安全服', both_missing: '两项均缺',
 } as const
 let applied = { ...filters.value }
+let requestId = 0
 
 async function load(page = 1, reset = false) {
-  if (busy.value) return
+  const id = ++requestId
   busy.value = true
   error.value = ''
   const query = reset ? { ...filters.value } : applied
   try {
-    result.value = await api.inspections(props.baseUrl, { ...query, page })
+    const next = await api.inspections(props.baseUrl, { ...query, page })
+    if (id !== requestId) return
+    result.value = next
     applied = query
   } catch (e) {
+    if (id !== requestId) return
     result.value = undefined
     error.value = e instanceof Error ? e.message : '无法读取着装检测记录'
-  } finally { busy.value = false }
+  } finally { if (id === requestId) busy.value = false }
 }
 async function viewEvidence(id: string) {
   busy.value = true
@@ -39,6 +43,7 @@ async function viewEvidence(id: string) {
     error.value = e instanceof Error ? e.message : '无法读取违规证据'
   } finally { busy.value = false }
 }
+defineExpose({ refresh: () => load(result.value?.page) })
 onMounted(() => load())
 </script>
 
@@ -57,12 +62,13 @@ onMounted(() => load())
       <div class="inspection-summary">
         <span>已完成 <b>{{ result.totals.completed }}</b> 次</span>
         <span>未完成 <b>{{ result.totals.incomplete }}</b> 次</span>
-        <span>发现违规 <b>{{ result.totals.violating_inspections }}</b> 次</span>
+        <span>确认违规 <b>{{ result.totals.violating_inspections }}</b> 次</span>
         <span>累计检测 <b>{{ result.totals.total_people }}</b> 人次</span>
         <span>合规 <b>{{ result.totals.compliant }}</b> 人次</span>
         <span>违规 <b>{{ result.totals.improper_attire }}</b> 人次</span>
+        <span class="pending" role="status">待复核 <b>{{ result.totals.pending_records }}</b> 条 · <b>{{ result.totals.pending_people }}</b> 人次</span>
       </div>
-      <p class="inspection-intro">按检测日期筛选。采样不足 8 帧或最后一个采样时段无画面时，本轮检测标为未完成，不计入人数汇总。同一人在不同轮次分别计数，同一轮内同时缺少安全帽和反光背心只计 1 人。未判违规的人员均按合规统计，包括证据不足者。点击任务 ID 可筛选该任务。</p>
+      <p class="inspection-intro">算法标出的人员先计入待复核，保存后按人工结论计入合规或违规。其他人员按合规统计。两项均缺只算 1 人违规，不同轮次分别计数。采样不足 8 帧或最后一个时段无画面时，本轮不计入人数。点击任务 ID 可筛选该任务。</p>
       <div v-if="result.items.length" class="inspection-scroll">
         <table aria-label="着装检测明细">
           <thead><tr>
@@ -76,8 +82,8 @@ onMounted(() => load())
                 <button type="button" class="text-button task-filter" :disabled="busy" @click="filters.task_id = row.task_id; load(1, true)">{{ row.task_id }}</button>
               </td>
               <td>{{ row.inspection.collected }} / {{ row.inspection.expected }}<small>{{ row.inspection.status === 'incomplete' ? '未完成' : '已完成' }}</small></td>
-              <td v-for="(_, key) in columns" :key="key" :class="{ violation: key === 'improper_attire' && row.statistics?.improper_attire }">{{ row.statistics?.[key] ?? '—' }}</td>
-              <td><button v-if="row.violation_id" type="button" class="text-button" :disabled="busy" @click="viewEvidence(row.violation_id)">查看证据</button><span v-else>—</span></td>
+              <td v-for="(_, key) in columns" :key="key" :class="{ violation: key === 'improper_attire' && row.statistics?.improper_attire, pending: key === 'pending_people' && row.statistics?.pending_people }">{{ row.statistics?.[key] ?? '—' }}</td>
+              <td><button v-if="row.violation_id" type="button" class="text-button" :disabled="busy" @click="viewEvidence(row.violation_id)">{{ row.statistics?.pending_people ? '去复核' : '查看证据' }}</button><span v-else>—</span></td>
             </tr>
           </tbody>
           <tfoot><tr>
@@ -104,11 +110,12 @@ onMounted(() => load())
 .inspection-summary b { margin:0 4px; font-size:18px; color:var(--wine) }
 .inspection-scroll { overflow:auto; min-height:140px; border:1px solid var(--border); border-radius:8px }
 table { width:100%; white-space:nowrap; border-spacing:0; text-align:left; font-variant-numeric:tabular-nums }
-th, td { padding:10px 12px; border-bottom:1px solid var(--border) }
+th, td { padding:10px 9px; border-bottom:1px solid var(--border) }
 th { position:sticky; top:0; background:#fbf5f7; color:var(--wine) }
 tfoot td { font-weight:600; color:var(--wine); background:#fbf5f7 }
 small, .task-filter { display:block; margin-top:5px; font-size:11px }
 small { color:#846975 }
 .task-filter { padding:0; max-width:22ch; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.pending, .inspection-summary .pending b { color:#965411; font-weight:700 }
 .violation { font-weight:700; color:#b12336 }
 </style>

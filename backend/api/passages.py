@@ -32,17 +32,24 @@ def csv_rows(archive, query):
     buf = StringIO()
     writer = csv.writer(buf)
     writer.writerow(['记录编号','源编号','输入源','通行时间','时间来源','视频确认位置(秒)','车辆ID','方向',
-                     '距离(m)','用时(s)','区间速度(km/h)','限速(km/h)','超出(km/h)','状态','抓拍'])
+                     '距离(m)','用时(s)','区间速度(km/h)','限速(km/h)','超出(km/h)','状态','抓拍','入口抓拍时间','入口视频位置(秒)','出口抓拍时间','出口视频位置(秒)'])
     yield '\ufeff' + buf.getvalue()
     for row in archive.rows(query):
         buf.seek(0)
         buf.truncate()
+        photos = row.get('photos', {})
+        entry, exit_photo = photos.get('entry', {}), photos.get('exit', {})
+        status = {'saved':'已保存','disabled':'未开启','expired':'已清理','failed':'失败','missing':'无有效帧'}
+        description = status[row['photo_status']]
+        if photos:
+            description = f"入口{status[entry['status']]} / 出口{status[exit_photo['status']]}"
         values = [row['id'], row['source_code'], row['source_name'], row['passed_at'].replace('T',' '),
                   '画面' if row['time_source']=='ocr' else '系统', row['confirmation_seconds'],
                   row['target_id'], '近端到远端' if row['direction']=='near_to_far' else '远端到近端',
                   round(row['distance_m'],3), round(row['elapsed_s'],4), row['speed_kmh'], row['limit_kmh'],
                   row['excess_kmh'], '超速' if row['overspeed'] else '正常',
-                  {'saved':'已保存','disabled':'未开启','expired':'已清理','failed':'失败','missing':'无有效帧'}[row['photo_status']]]
+                  description, (entry.get('timestamp') or {}).get('value'), entry.get('video_seconds'),
+                  (exit_photo.get('timestamp') or {}).get('value'), exit_photo.get('video_seconds')]
         writer.writerow(["'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v for v in values])
         yield buf.getvalue()
 
@@ -54,9 +61,9 @@ def export(query=Depends(filters)):
 
 
 @router.get('/{record_id}/image')
-def photo(record_id: str, download: bool=False):
+def photo(record_id: str, download: bool=False, gate: Literal["entry", "exit"] | None=None):
     try:
-        path = manager.evidence.passages.image(record_id)
+        path = manager.evidence.passages.image(record_id, gate)
     except (KeyError,ValueError,FileNotFoundError):
         raise HTTPException(404,'照片未保存或已清理')
     return FileResponse(path, media_type='image/jpeg', filename=path.name,

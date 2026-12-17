@@ -74,7 +74,8 @@ class SnapshotRuntimeTests(unittest.TestCase):
             self.assertIsNone(packet['recording_error'])
             totals=manager.evidence.inspections()['totals']
             self.assertNotIn('unknown', totals)
-            self.assertEqual((totals['completed'],totals['total_people'],totals['compliant'],totals['improper_attire']), (2,2,1,1))
+            self.assertEqual((totals['completed'],totals['total_people'],totals['compliant'],
+                              totals['improper_attire'],totals['pending_people']), (2,2,1,0,1))
             manager.evidence.ocr.read.assert_called_once()
             manager.finish(task,'stopped')
 

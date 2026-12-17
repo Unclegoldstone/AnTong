@@ -61,6 +61,7 @@ class PPEStorageTests(unittest.TestCase):
         self.assertFalse(list(self.store.root.rglob('*.jpg')))
         result = self.store.inspections()
         self.assertEqual(result['totals'], dict(completed=1, incomplete=1, violating_inspections=0,
+            pending_records=0, pending_people=0,
             total_people=2, compliant=2, improper_attire=0, no_helmet=0, no_vest=0, both_missing=0))
         skipped = next(x for x in result['items'] if x['inspection']['status']=='incomplete')
         self.assertIsNone(skipped['statistics'])
@@ -115,7 +116,7 @@ class PPEStorageTests(unittest.TestCase):
         saved = json.loads(path.read_text(encoding='utf-8'))
         self.assertEqual(saved['non_violation_boxes'], expected)
         self.assertEqual([box['id'] for box in saved['output']['annotations']], ['a0','a1'])
-        self.assertEqual(record, saved)
+        self.assertEqual(record, dict(saved, person_reviews=[None, None], pending_people=2))
         self.assertEqual(self.store_sample(sample), [])
         self.reader.read.assert_called_once()
         self.assertEqual(len(list(self.store.root.rglob('*.jpg'))), 4)
@@ -137,8 +138,9 @@ class PPEStorageTests(unittest.TestCase):
         self.assertEqual(fresh.query()['total'], 1)
         self.assertEqual(fresh.query()['items'][0]['non_violation_boxes'], expected)
         self.assertEqual(fresh.inspections(), before)
-        self.assertEqual(fresh.inspections()['totals'], dict(completed=2, incomplete=0, violating_inspections=1,
-            total_people=6, compliant=4, improper_attire=2, no_helmet=2, no_vest=1, both_missing=1))
+        self.assertEqual(fresh.inspections()['totals'], dict(completed=2, incomplete=0, violating_inspections=0,
+            pending_records=1, pending_people=2, total_people=6, compliant=4, improper_attire=0,
+            no_helmet=0, no_vest=0, both_missing=0))
 
     def test_legacy_counts_merge_in_existing_index_and_after_json_rebuild(self):
         rid, = self.store_sample(inspection(violations=True))
@@ -171,8 +173,9 @@ class PPEStorageTests(unittest.TestCase):
                 self.store = ViolationStore(self.store.root, self.reader)
             for page in range(1, 5):
                 result = self.store.inspections(task_id='task', page_size=1, page=page)
-                self.assertEqual(result['totals'], dict(completed=3, incomplete=1, violating_inspections=1,
-                    total_people=8, compliant=6, improper_attire=2, no_helmet=2, no_vest=1, both_missing=1))
+                self.assertEqual(result['totals'], dict(completed=3, incomplete=1, violating_inspections=0,
+                    pending_records=1, pending_people=2, total_people=8, compliant=6, improper_attire=0,
+                    no_helmet=0, no_vest=0, both_missing=0))
                 row, = result['items']
                 if row['inspection']['status'] == 'completed':
                     self.assertEqual(row['statistics']['compliant'], 2)
