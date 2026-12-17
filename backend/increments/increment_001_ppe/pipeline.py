@@ -1,4 +1,4 @@
-"""增量 1。先在输入源 ROI 检出人员，再按人裁剪并在一次短巡检内确认装备。"""
+"""增量 1。先在输入源 ROI 检出人员，再按人裁剪并在一个采样窗口内确认装备。"""
 from copy import deepcopy
 from functools import lru_cache
 import math

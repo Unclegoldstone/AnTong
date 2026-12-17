@@ -34,8 +34,8 @@ function time(snapshot: IncrementSnapshot) {
           <button type="button" class="snapshot-open" :aria-label="'放大快照 ' + card.name" @click="open(card.id)"><SnapshotImage :snapshot="card.snapshot" :display="display" /><span><Expand :size="12" />点击放大</span></button>
           <time><template v-if="card.ppe && card.snapshot.output.inspection?.status === 'completed'">最近完成 · </template>{{ time(card.snapshot) }}</time>
         </template>
-        <div v-else-if="!card.statistics.length" class="snapshot-empty"><Camera :size="25" /><span>{{ card.ppe ? '暂无完整巡检结果' : '等待此增量的首次采样' }}</span></div>
-        <p v-else class="snapshot-no-target">最近巡检结果 · 暂无对应画面</p>
+        <div v-else-if="!card.statistics.length" class="snapshot-empty"><Camera :size="25" /><span>{{ card.ppe ? '暂无完整的着装检测结果' : '等待此增量的首次采样' }}</span></div>
+        <p v-else class="snapshot-no-target">最近一次着装检测结果 · 暂无对应画面</p>
         <div v-if="card.statistics.length" class="snapshot-metrics">
           <div v-for="metric in card.statistics.filter(m => m.display !== false)" :key="metric.key" :class="{ violation: metric.key === 'improper_attire' && metric.value > 0 }">
             <span>{{ metric.name }}</span><b>{{ metric.value }}<small>{{ metric.unit }}</small></b>

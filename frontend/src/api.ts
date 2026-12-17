@@ -1,6 +1,6 @@
 import type { ServerTask } from './backgroundTasks'
 import type { SavedInput } from './inputPersistence'
-import type { Increment, Settings, Source, IncrementOutput, DisplaySettings, VideoExportJob, ViolationRecord, InspectionPage } from './types'
+import type { Increment, Settings, Source, IncrementOutput, DisplaySettings, VideoExportJob, ViolationRecord, InspectionPage, PassageFilters, PassagePage } from './types'
 import { normalizeSettings } from './lib.ts'
 import type { SpeakerCatalog, SpeakerJob, SpeakerSettings } from './types'
 import { defaultSpeakerSettings } from './speakers.ts'
@@ -59,6 +59,12 @@ export const api = {
   violationOverview: (base: string, id: string) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/overview',
   violationPerson: (base: string, id: string, index: number) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/people/'+index,
   violations: (base: string, filters: {source: string;date: string;increment: string;category: string;page: number}) => request<{items: ViolationRecord[];total: number}>(base, '/api/v1/violations?' + new URLSearchParams(Object.entries(filters).map(([key,value])=>[key,String(value)])).toString()),
+  passages: (base: string, filters: PassageFilters, page: number) =>
+    request<PassagePage>(base, '/api/v1/vehicle-passages?' + new URLSearchParams({ ...filters, page: String(page) })),
+  passageCsv: (base: string, filters: PassageFilters) =>
+    base.replace(/\/$/, '') + '/api/v1/vehicle-passages/export.csv?' + new URLSearchParams({ ...filters }),
+  passageImage: (base: string, id: string, download = false) =>
+    base.replace(/\/$/, '') + '/api/v1/vehicle-passages/' + encodeURIComponent(id) + '/image' + (download ? '?download=true' : ''),
   violationOptions: (base: string) => request<{sources:{source_code:string;source_name:string}[];dates:string[];increments:string[]}>(base, '/api/v1/violations/options'),
   violation: (base: string, id: string) => request<ViolationRecord>(base, '/api/v1/violations/'+encodeURIComponent(id)),
   violationImage: (base: string, id: string) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/image',

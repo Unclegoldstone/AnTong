@@ -89,7 +89,8 @@ class AnnotationRenderer:
                 label_text = re.sub(r'\s{2,}', ' ', label_text).strip()
                 text = ' '.join(s for s in (label_text if label else '', f'{annotation.confidence:.0%}' if confidence else '') if s)
                 if text:
-                    self.text(draw, text, x1, y1, color, font, width, height,
+                    label_color = '#102a56' if annotation.class_name == 'speed_zone' else color
+                    self.text(draw, text, x1, y1, label_color, font, width, height,
                               annotation.class_name in ('speed_vehicle', 'overspeed_vehicle'))
                 if identity:
                     self.text(draw, f'ID {annotation.target_id}', x1, y2, color, font, width, height)
@@ -196,7 +197,7 @@ class VideoExporter:
             # 永远处理完整视频一次；与实时预览使用不同会话，不影响其统计或进度。
             task_request = TaskRequest.model_validate(request.model_dump(exclude={'display','overlay'}))
             task = self.manager.create(task_request, purpose='export')
-            task.force_snapshot = True  # 保留巡检节奏，导出不重复写入巡检及违规历史。
+            task.force_snapshot = True  # 沿用采样节奏，导出时不重复写入着装检测记录或违规记录。
             job = ExportJob(task, request.model_copy(deep=True), target)
             self.jobs[job.id] = job
             self.executor.submit(self.run, job, exe)

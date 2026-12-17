@@ -4,6 +4,8 @@ import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Cctv, Check, ChevronD
 import GlobalSettings from './components/GlobalSettings.vue'
 import TrainingCaptureStatus from './components/TrainingCaptureStatus.vue'
 import ViolationRecords from './components/ViolationRecords.vue'
+import VehiclePassages from './components/VehiclePassages.vue'
+import { CarFront } from 'lucide-vue-next'
 import InspectionHistory from './components/InspectionHistory.vue'
 import { openCameraPreview } from './cameraPreview'
 import { taskRecovery, taskStatusLabel } from './backgroundTasks'
@@ -88,6 +90,8 @@ const editorTraining = ref(false)
 const sourceEditorOpen = ref(false)
 const savingSource = ref(false)
 const violationRecords = ref<InstanceType<typeof ViolationRecords>>()
+const passageDialog = ref<HTMLDialogElement>()
+const showingPassages = ref(false)
 const inspectionDialog = ref<HTMLDialogElement>()
 const showingInspections = ref(false)
 
@@ -240,6 +244,7 @@ const isSpeed = computed(() => current.value?.draft.incrementId === 'increment_0
 function loadRoadTest() {
   if (!current.value || locked.value) return
   current.value.draft.vehicleSpeed = {
+    ...current.value.draft.vehicleSpeed!,
     length: 42, width: 10, maxSpeed: 30,
     points: [[310/1920,859/1080],[1596/1920,595/1080],[430/1920,241/1080],[158/1920,274/1080]],
   }
@@ -503,7 +508,8 @@ function onMediaError() {
       <div class="header-right">
         <span class="header-clock">{{ dateText }} <b>{{ timeText }}</b></span>
         <span class="header-divider"></span>
-        <button type="button" class="connection-button history-button" aria-label="巡检历史" :disabled="mode !== 'api'" @click="showingInspections = true; inspectionDialog?.showModal()"><Clock3 :size="15" /><span>巡检历史</span></button>
+        <button type="button" class="connection-button history-button" aria-label="着装检测记录" :disabled="mode !== 'api'" @click="showingInspections = true; inspectionDialog?.showModal()"><Clock3 :size="15" /><span>着装检测记录</span></button>
+        <button type="button" class="connection-button history-button" aria-label="车辆通行记录" title="车辆通行记录" :disabled="mode !== 'api'" @click="showingPassages = true; passageDialog?.showModal()"><CarFront :size="16" /><span>车辆通行记录</span></button>
         <button type="button" class="connection-button records-button" :disabled="mode !== 'api'" @click="violationRecords?.open()"><FolderOpen :size="15" />违规记录</button>
         <button class="connection-button" @click="openConnection"><span class="status-dot" :class="mode === 'mock' ? 'amber' : connectionError ? 'red' : 'green'"></span>{{ mode === 'mock' ? '演示模式' : connectionError ? '连接异常' : '后端已连接' }}<ChevronDown :size="14" /></button>
         <button type="button" class="icon-button global-settings-button" aria-label="全局设置" title="全局设置" @click="globalSettings?.open()"><Settings :size="21" /></button>
@@ -613,7 +619,7 @@ function onMediaError() {
           <p v-if="mode === 'api' && source?.incrementIds?.some(id=>['increment_001_ppe','increment_003_danger_area','increment_004_vehicle_speed'].includes(id)) && source.recordViolations !== false" class="recording-status">自动保存已开启 · 违规证据 {{ current?.violationRecords || 0 }} 条</p>
           <p v-if="current?.recordingError" class="export-error" role="alert">{{current.recordingError}}</p>
           <TrainingCaptureStatus v-if="mode === 'api' && source && current" :source="source" :task="current" />
-          <p class="export-video-note">导出完整视频并保留原音轨。增量1按巡检设置分析。结果保存至 outputs，成功后替换同名文件。</p>
+          <p class="export-video-note">导出完整视频并保留原音轨。增量 1 沿用着装检测的采样设置。结果保存至 outputs，成功后替换同名文件。</p>
           <p><span class="status-dot" :class="reconnecting ? 'amber' : current?.status === 'running' ? 'green' : 'gray'"></span>{{ locked ? '运行期间配置已锁定，停止后可修改' : '设置仅应用于当前选中的输入源' }}</p></div></section>
 
         <!-- 只展示当前增量返回的计数，避免引入累计、趋势或运行指标。 -->
@@ -625,7 +631,7 @@ function onMediaError() {
             <h3>累计告警</h3><p class="count-caption">本次任务内各类别首次确认次数，持续告警不重复计数。</p>
             <div class="simple-counts"><div v-for="metric in current.output.statistics.filter(m => ['fire_alarm_events', 'smoke_alarm_events'].includes(m.key))" :key="metric.key" class="count-row"><span>{{ metric.name }}</span><strong>{{ metric.value }}<small>{{ metric.unit }}</small></strong></div></div>
           </div>
-          <p v-else-if="mode === 'api' && current?.output?.increment_id === 'increment_001_ppe'" class="snapshot-stat-caption">最近巡检结果 · {{ source?.kind === 'file' ? '视频第 ' + ((current.output.sample_media_timestamp_ms || 0) / 1000).toFixed(2) + ' 秒' : current.output.sampled_at ? new Date(current.output.sampled_at).toLocaleTimeString('zh-CN', { hour12: false }) : '等待采样' }}</p>
+          <p v-else-if="mode === 'api' && current?.output?.increment_id === 'increment_001_ppe'" class="snapshot-stat-caption">最近一次着装检测结果 · {{ source?.kind === 'file' ? '视频第 ' + ((current.output.sample_media_timestamp_ms || 0) / 1000).toFixed(2) + ' 秒' : current.output.sampled_at ? new Date(current.output.sampled_at).toLocaleTimeString('zh-CN', { hour12: false }) : '等待采样' }}</p>
           <div v-if="mode === 'api' && current?.output?.increment_id !== 'increment_002_fire_smoke' && current?.output?.statistics.length" class="simple-counts">
             <div v-for="metric in current.output.statistics.filter(m => m.display !== false)" :key="metric.key" class="count-row">
               <span>{{ metric.name }}</span><strong>{{ metric.value }}<small>{{ metric.unit }}</small></strong>
@@ -664,7 +670,24 @@ function onMediaError() {
                 <button type="button" class="primary-button danger-zone-draw-button" :disabled="locked || !source" @click="drawIncrementRegion('zone')"><SquareDashed :size="20" />{{current.draft.vehicleSpeed.points.length ? '重新标定测速区' : '标定测速区'}}</button>
                 <button type="button" class="text-button" :disabled="locked" @click="loadRoadTest">载入 Road_test 同机位标定（42 × 10 米，限速 30）</button>
                 <p class="algorithm-note">按近左、近右、远右、远左点选路面四角。两条蓝线自动生成。完整通过后才按区间均速判定超速，绿框估速仅供参考。请确保输入源 ROI 覆盖整个测速区。</p>
-                <p v-if="source?.recordViolations === false" class="algorithm-note">当前输入源已关闭自动保存，超速时不会保存抓拍。</p>
+                <div class="algorithm-grid">
+                  <label class="algorithm-field">抓拍模式
+                    <select v-model="current.draft.vehicleSpeed.captureMode" :disabled="locked">
+                      <option value="all">全部车辆抓拍</option>
+                      <option value="overspeed">仅超速车辆抓拍</option>
+                      <option value="none">仅记录数据</option>
+                    </select>
+                  </label>
+                  <label class="algorithm-field">图片质量（%）
+                    <input type="number" min="1" max="100" step="1" v-model.number="current.draft.vehicleSpeed.imageQuality" :disabled="locked || current.draft.vehicleSpeed.captureMode === 'none'" />
+                  </label>
+                </div>
+                <label class="loop-option"><input type="checkbox" v-model="current.draft.vehicleSpeed.autoCleanup" :disabled="locked" />自动清理本输入源的过期车辆照片</label>
+                <template v-if="current.draft.vehicleSpeed.autoCleanup">
+                  <label class="algorithm-field">照片保留天数<input type="number" min="1" max="3650" step="1" v-model.number="current.draft.vehicleSpeed.retentionDays" :disabled="locked" /></label>
+                  <p class="algorithm-note">按保存时间清理，包括超速证据照片。通行和告警数据保留，照片删除后无法恢复。</p>
+                </template>
+                <p v-if="source?.recordViolations === false" class="algorithm-note">当前输入源已关闭自动保存，不保存车辆通行记录或照片。</p>
               </div>
             </template>
             <template v-if="current.draft.incrementId === 'increment_003_danger_area' && current.draft.dangerArea">
@@ -679,22 +702,22 @@ function onMediaError() {
               <h4 class="danger-zone-step">3. 检测阈值</h4>
             </template>
             <div class="field-top threshold-label"><label for="threshold">{{ mode === 'api' && current.draft.incrementId === 'increment_001_ppe' ? '安全帽 / 背心检测阈值' : current.draft.incrementId === 'increment_002_fire_smoke' ? '明火检测阈值' : '置信度阈值' }}</label><output for="threshold">{{ current.draft.threshold.toFixed(2) }}</output></div><input id="threshold" v-model.number="current.draft.threshold" class="threshold-slider" type="range" min="0.1" max="0.99" step="0.01" :disabled="locked" /><div class="range-labels"><span>更高召回</span><span>更高置信度</span></div>
-            <div class="parameter-row"><div><label for="fps">{{ mode === 'api' ? '播放上限' : '分析频率' }} <span>帧/秒</span></label><input id="fps" v-model.number="current.draft.sampleFps" type="number" min="1" max="25" step="1" :disabled="locked" /></div><div v-if="mode === 'mock'"><label for="duration">持续确认 <span>秒</span></label><input id="duration" v-model.number="current.draft.duration" type="number" min="0" max="60" step="0.5" :disabled="locked" /></div><div v-else><label>处理方式</label><div class="static-parameter">{{ current.draft.incrementId === 'increment_002_fire_smoke' ? '采样检测 + 时间确认' : current.draft.incrementId === 'increment_003_danger_area' ? '逐帧跟踪 + 入区确认' : isSpeed ? '逐帧跟踪 + 区间测速' : '定期抽帧巡检' }}</div></div></div>
+            <div class="parameter-row"><div><label for="fps">{{ mode === 'api' ? '播放上限' : '分析频率' }} <span>帧/秒</span></label><input id="fps" v-model.number="current.draft.sampleFps" type="number" min="1" max="25" step="1" :disabled="locked" /></div><div v-if="mode === 'mock'"><label for="duration">持续确认 <span>秒</span></label><input id="duration" v-model.number="current.draft.duration" type="number" min="0" max="60" step="0.5" :disabled="locked" /></div><div v-else><label>处理方式</label><div class="static-parameter">{{ current.draft.incrementId === 'increment_002_fire_smoke' ? '采样检测 + 时间确认' : current.draft.incrementId === 'increment_003_danger_area' ? '逐帧跟踪 + 入区确认' : isSpeed ? '逐帧跟踪 + 区间测速' : '定期抽帧检测' }}</div></div></div>
             <label v-if="source?.kind === 'file'" class="loop-option"><input v-model="source.loop" type="checkbox" :disabled="locked" />视频循环分析<small>每轮重新分析，直到手动停止。</small></label>
             <div v-if="mode === 'api' && current.draft.incrementId === 'increment_001_ppe'" class="algorithm-settings">
               <label class="algorithm-field" for="person-confidence">人员检测阈值（默认 {{ inspectionDefaults.personConfidence.toFixed(2) }}）<input id="person-confidence" v-model.number="current.draft.personConfidence" type="number" min="0.01" max="0.99" step="0.01" :disabled="locked" /></label>
               <div class="algorithm-grid">
-                <label class="algorithm-field" for="inspection-interval">巡检周期（秒）<input id="inspection-interval" v-model.number="current.draft.inspectionInterval" type="number" min="3" max="3600" step="any" :disabled="locked" /></label>
+                <label class="algorithm-field" for="inspection-interval">检测周期（秒）<input id="inspection-interval" v-model.number="current.draft.inspectionInterval" type="number" min="3" max="3600" step="any" :disabled="locked" /></label>
                 <label class="algorithm-field" for="inspection-window">采样窗口（秒）<input id="inspection-window" v-model.number="current.draft.inspectionWindow" type="number" min="1" max="15" step="any" :disabled="locked" /></label>
                 <label class="algorithm-field" for="inspection-samples">每次采样（帧）<input id="inspection-samples" v-model.number="current.draft.inspectionSamples" type="number" min="8" max="60" step="1" :disabled="locked" /></label>
                 <label class="algorithm-field" for="vest-review">背心复核<select id="vest-review" v-model="current.draft.vestReview" :disabled="locked">
                   <option value="auto">自动（ZA_3）</option><option value="base">关闭</option><option value="review">强制启用</option>
                 </select></label>
               </div>
-              <p class="count-caption">默认每 60 秒独立巡检一次，在周期开始的 3 秒内等间隔抽取 15 帧。至少采到 8 帧，且最后一个采样时段有画面，才计入汇总。背心复核仅适用于 ZA_3 同机位。</p>
+              <p class="count-caption">默认每 60 秒检测一次着装，在周期开始的 3 秒内等间隔抽取 15 帧。至少采到 8 帧，且最后一个采样时段有画面，才计入汇总。背心复核仅适用于 ZA_3 同机位。</p>
               <p v-if="inspectionIssue" class="review-error" role="alert">{{ inspectionIssue }}</p>
               <button class="text-button" :disabled="locked" @click="w.resetAlgorithmSettings">恢复算法默认值</button>
-              <p class="algorithm-note">每次巡检统计最后一张采样图中检测区域内的人员，结合多帧判断着装。确认未戴安全帽或未穿反光背心即计违规，每人只计一次。其余人员（含证据不足者）按合规统计。播放和导出时，仅在巡检完成帧用红框标记违规人员、绿框标记合规人员。单图仅供预览。</p>
+              <p class="algorithm-note">每轮根据最后一张采样图统计检测区域内的人数，结合多帧判断着装。确认未戴安全帽或未穿反光背心即计违规，每人只计一次。其余人员（含证据不足者）按合规统计。播放和导出时，仅在每轮检测完成的那一帧用红框标记违规人员、绿框标记合规人员。单图仅供预览。</p>
             </div>
             <div v-if="current.draft.incrementId === 'increment_003_danger_area' && current.draft.dangerArea" class="algorithm-settings">
               <h4>其他参数</h4>
@@ -729,15 +752,22 @@ function onMediaError() {
 <div class="modal-footer"><button type="button" class="secondary-button" @click="incrementDialog?.close()">关闭</button><button type="button" class="primary-button" :disabled="locked" @click="saveIncrementSettings"><Check :size="15" />保存设置</button></div></template></dialog>
     <dialog ref="inspectionDialog" class="modal inspection-history-modal" aria-labelledby="inspection-title" @close="showingInspections = false">
       <div class="modal-heading">
-        <h2 id="inspection-title"><Clock3 :size="19" />增量 1 巡检历史</h2>
-        <button type="button" class="icon-button" aria-label="关闭巡检历史" @click="inspectionDialog?.close()"><X :size="18" /></button>
+        <h2 id="inspection-title"><Clock3 :size="19" />增量 1 着装检测记录</h2>
+        <button type="button" class="icon-button" aria-label="关闭着装检测记录" @click="inspectionDialog?.close()"><X :size="18" /></button>
       </div>
       <InspectionHistory v-if="showingInspections" :base-url="baseUrl" @evidence="violationRecords?.open($event)" />
+    </dialog>
+    <dialog ref="passageDialog" class="modal inspection-history-modal" aria-labelledby="passage-title" @close="showingPassages = false">
+      <div class="modal-heading">
+        <h2 id="passage-title"><CarFront :size="20" />车辆通行记录</h2>
+        <button type="button" class="icon-button" aria-label="关闭车辆通行记录" @click="passageDialog?.close()"><X :size="18" /></button>
+      </div>
+      <VehiclePassages v-if="showingPassages" :base-url="baseUrl" />
     </dialog>
     <ViolationRecords ref="violationRecords" :base-url="baseUrl" />
     <dialog ref="sourceDialog" class="modal source-config-modal" @close="sourceEditorOpen = false"><form @submit.prevent="saveSource"><div class="modal-heading"><h2>{{ editorId ? '编辑输入源' : '添加输入源' }}</h2><button type="button" class="icon-button" aria-label="关闭输入源设置" @click="sourceDialog?.close()"><X :size="18" /></button></div>
       <label class="modal-label" for="input-name">输入源名称</label><input id="input-name" v-model="editorName" maxlength="80" required />
-      <label class="modal-label" for="source-code">源编号（保存目录）</label><input id="source-code" v-model="editorCode" maxlength="64" placeholder="留空自动生成，例如 source_001" /><label class="loop-option"><input v-model="editorRecording" type="checkbox" />自动保存增量1巡检、增量3入侵和增量4超速记录</label><p class="modal-hint">增量1每次巡检保存统计，确认违规时另存图片。增量4每次超速保存一张区间内抓拍。关闭后不保存巡检历史和违规证据。增量2暂不记录。OCR 读取完整画面顶部 20% 区域。</p>
+      <label class="modal-label" for="source-code">源编号（保存目录）</label><input id="source-code" v-model="editorCode" maxlength="64" placeholder="留空自动生成，例如 source_001" /><label class="loop-option"><input v-model="editorRecording" type="checkbox" />自动保存增量1着装检测、增量3入侵和增量4车辆通行记录</label><p class="modal-hint">增量1每轮着装检测保存统计结果，确认违规时另存图片。增量4默认每辆车完成区间测速后保存一张照片。关闭后不保存着装检测、车辆通行记录和违规证据。增量2暂不记录。OCR 读取完整画面顶部 20% 区域。</p>
       <template v-if="mode === 'api'">
         <label class="loop-option"><input id="collect-training-data" v-model="editorTraining" type="checkbox" aria-describedby="training-data-hint" />开启模型训练数据采集</label>
         <p id="training-data-hint" class="modal-hint">保存增量 1 每张实际推理帧的完整原图和预测文件。原图包含 ROI 以外的画面，无检测框。无人或未发现违规时也保存。目录可在全局设置中修改。</p>

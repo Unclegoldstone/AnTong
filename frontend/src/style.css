@@ -97,7 +97,7 @@
 .snapshot-image .detection-label b{font-size:7px;margin-left:4px}
 .snapshot-image .detection-id{font-size:7px;padding:1px 2px}
 
-/* 巡检统计与违规图片各自独立打开。 */
+/* 着装检测统计与违规图片各自独立打开。 */
 .inspection-history-modal { width:min(1440px,96vw); max-width:96vw; max-height:92vh; overflow:auto }
 .inspection-history-modal[open] { display:flex; flex-direction:column }
 .inspection-intro { font-size:12px; color:#9a8994; line-height:1.7 }

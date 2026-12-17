@@ -29,7 +29,23 @@ class Capture:
     rank: int
 
 
+@dataclass(frozen=True)
+class CompletedPassage:
+    target_id: str
+    direction: str
+    speed_kmh: float
+    limit_kmh: float
+    distance_m: float
+    elapsed_s: float
+    entry_ms: float
+
+    @property
+    def overspeed(self):
+        return self.speed_kmh > self.limit_kmh
+
+
 class SpeedOutput(IncrementOutput):
+    _passages: list[CompletedPassage] = PrivateAttr(default_factory=list)
     # 图片只交给本帧的本地证据存储，不进入 API、日志和视频标记。
     _captures: dict[str, Capture] = PrivateAttr(default_factory=dict)
 
@@ -94,21 +110,23 @@ class VehicleSpeedDetector:
                 frame_id=frame_id, timestamp_ms=timestamp_ms, annotations=list(session.shapes), statistics=[])
             cropped, (left, top, _, _) = crop_roi(frame, session.roi)
             rows = self.predict(cropped, session, threshold)
-            self._measure(frame, session, output, rows, left, top)
+            self._measure(frame, session, output, rows, left, top, cropped.shape[:2])
             return output
 
-    def _measure(self, frame, s, out, rows, left, top):
+    def _measure(self, frame, s, out, rows, left, top, crop_shape):
         now, limit = out.timestamp_ms / 1000, s.road.maxSpeed
         h, w = frame.shape[:2]
         seen, boxes, jpeg = set(), [], None
+        rows = list(rows)
+        real_boxes = [clip(((left+x1)/w, (top+y1)/h, (left+x2)/w, (top+y2)/h))
+                      for x1, y1, x2, y2, *_ in rows]
         for tid, estimator in list(s.tracks.items()):
             if now - estimator.last_seen > max(1.5, estimator.max_gap):
                 del s.tracks[tid]
                 s.captures.pop(tid, None)
-        for x1, y1, x2, y2, track_id, score, *_ in rows:
+        for (x1, y1, x2, y2, track_id, score, *_), box in zip(rows, real_boxes):
             tid = int(track_id)
             seen.add(tid)
-            box = clip(((left+x1)/w, (top+y1)/h, (left+x2)/w, (top+y2)/h))
             foot = ((box[0]+box[2])/2, box[3])
             if cv2.pointPolygonTest(s.polygon, foot, False) < 0:
                 s.gaps.tracks.pop(tid, None)
@@ -127,9 +145,12 @@ class VehicleSpeedDetector:
             if entry != p.entry and tid in s.captures and (
                     p.entry is None or s.captures[tid].timestamp_ms <= p.entry[1] * 1000):
                 s.captures.pop(tid, None)
-            # 分档选择最靠近中线的真实帧。同帧共享一次编码，每辆车只留一张。
-            if s.record and p.average is None and p.near < y < p.far:
-                rank = int(10 * min(y-p.near, p.far-y) / (p.far-p.near))
+            # 真实帧按居中程度、边缘截断、遮挡和置信度分档。同帧共享一次编码。
+            if s.record and s.road.captureMode != 'none' and p.average is None and p.near < y < p.far:
+                center = 2 * min(y-p.near, p.far-y) / (p.far-p.near)
+                overlap = max((box_iou(box, other) for other in real_boxes if other is not box), default=0.)
+                intact = x1 > 1 and y1 > 1 and x2 < crop_shape[1]-1 and y2 < crop_shape[0]-1
+                rank = int(8*center + 3*float(score) + 3*intact - 5*overlap)
                 if tid not in s.captures or rank > s.captures[tid].rank:
                     if jpeg is None:
                         ok, data = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
@@ -147,6 +168,13 @@ class VehicleSpeedDetector:
                 if pending:
                     s.count += 1
                     photo = s.captures.pop(tid, None)
+                    if s.record:
+                        out._passages.append(CompletedPassage(str(tid),
+                            'near_to_far' if p.entry[0] == p.near else 'far_to_near',
+                            avg, limit, p.far-p.near, p.elapsed, p.entry[1]*1000))
+                        if (photo and (over or s.road.captureMode == 'all')
+                                and p.entry[1]*1000 < photo.timestamp_ms < (p.entry[1]+p.elapsed)*1000):
+                            out._captures[str(tid)] = photo
                     if over:
                         s.total += 1
                         out.alarms.append(AlarmRecord(id=f'{out.task_id}-speed-{s.total}', kind='overspeed',
@@ -154,8 +182,6 @@ class VehicleSpeedDetector:
                             camera_id=out.camera_id, increment_id=INCREMENT_ID, timestamp_ms=out.timestamp_ms,
                             first_detected_ms=p.entry[1]*1000, section_speed_kmh=avg, speed_limit_kmh=limit,
                             excess_kmh=round(avg-limit, 2), section_distance_m=p.far-p.near, section_time_s=p.elapsed))
-                        if photo and p.entry[1]*1000 < photo.timestamp_ms < (p.entry[1]+p.elapsed)*1000:
-                            out._captures[str(tid)] = photo
             mark = vehicle(tid, box, score, label, over)
             out.annotations.append(mark)
             s.gaps.observe(tid, now, box, mark)

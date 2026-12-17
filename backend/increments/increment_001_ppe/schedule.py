@@ -1,4 +1,4 @@
-"""按输入时钟划分巡检窗口。只缓存最近一次完成的统计，不持有原始视频帧。"""
+"""按输入时钟划分采样窗口。只缓存最近一次完成的统计，不持有原始视频帧。"""
 import math
 from threading import RLock
 
@@ -31,7 +31,7 @@ class SnapshotSession:
     def advance(self, frame_id, now):
         """每个时间段最多采用一张真实帧。掉帧时不重复补票，下一轮仍对齐原始时钟。"""
         if self.closed:
-            raise ValueError('巡检会话已结束')
+            raise ValueError('着装检测会话已结束')
         if frame_id <= self.last_frame or not math.isfinite(now) or now < self.last_time:
             raise ValueError('帧顺序或时间戳无效')
         self.last_frame, self.last_time = frame_id, now

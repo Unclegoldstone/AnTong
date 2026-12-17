@@ -6,7 +6,7 @@ import type { ServerTask } from '../src/backgroundTasks.ts'
 import type { InspectionCounts, Source, TaskState } from '../src/types.ts'
 import { emptyStats, normalizeSettings, statsCsv } from '../src/lib.ts'
 
-test('巡检只分合规和违规，违规明细不重复计入人数',()=>{
+test('着装检测只分合规和违规，违规明细不重复计入人数',()=>{
   const counts: InspectionCounts = {total_people:7, compliant:5, improper_attire:2, no_helmet:1, no_vest:2, both_missing:1}
   const metrics = Object.entries(counts)
     .map(([key,value])=>({key,name:key,value,unit:'人',scope:'current_frame' as const}))
@@ -14,9 +14,9 @@ test('巡检只分合规和违规，违规明细不重复计入人数',()=>{
   assert.equal(primaryCount(metrics.filter(m=>m.key!=='improper_attire'),'increment_001_ppe'),0)
   const source:Source={id:'in1',name:'输入源',kind:'camera',location:'现场',online:true}
   const csv=statsCsv(source,'增量1',{...emptyStats(),current:2},'后端结果',metrics)
-  assert.match(csv,/本次巡检违规人数/)
-  assert.match(csv,/compliant（人 \/ 本次巡检）/)
-  assert.match(csv,/improper_attire（人 \/ 本次巡检）/)
+  assert.match(csv,/本次检测违规人数/)
+  assert.match(csv,/compliant（人 \/ 本次检测）/)
+  assert.match(csv,/improper_attire（人 \/ 本次检测）/)
   assert.doesNotMatch(csv,/当前帧|unknown|待确认/)
 })
 test('增量1主要计数只使用不规范着装人数，不把旧单项指标相加',()=>{

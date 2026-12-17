@@ -33,7 +33,7 @@ class InferenceTests(unittest.TestCase):
     def test_finished_session_rejects_more_frames(self):
         model=detector(); session=model.create_session()
         model.finish_session(session,0,'stopped')
-        with self.assertRaisesRegex(ValueError,'巡检会话已结束'):
+        with self.assertRaisesRegex(ValueError,'着装检测会话已结束'):
             model.infer(np.zeros((240,320,3),np.uint8),task_id='a',camera_id='b',
                 frame_id=0,timestamp_ms=0,session=session)
 

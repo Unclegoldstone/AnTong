@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.configuration import router as configuration_router
 from api.routes import router
 from api.violations import router as violation_router
+from api.passages import router as passage_router
 from runtime.speakers import speakers
 from common.config import ORIGINS
 from runtime.manager import manager
@@ -23,6 +24,7 @@ app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_methods=["GET", 
 app.include_router(router)
 app.include_router(configuration_router)
 app.include_router(violation_router)
+app.include_router(passage_router)
 
 if __name__ == "__main__":
     import uvicorn

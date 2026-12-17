@@ -19,7 +19,7 @@ test('分析请求携带稳定源编号、保存开关和独立OCR区域',async 
   await api.start('http://127.0.0.1:8000',{...source,recordViolations:false,ocrRoi:[0,0,.8,.15]},settings)
   assert.equal(body.record_violations,false);assert.deepEqual(body.ocr_roi,[0,0,.8,.15])
 })
-test('完整视频导出沿用巡检参数和输入源检测区',async t=>{
+test('完整视频导出沿用着装检测参数和输入源检测区',async t=>{
   let body:Record<string,unknown>={}
   t.mock.method(globalThis,'fetch',async (_url:unknown,options:RequestInit)=>{body=JSON.parse(options.body as string);return new Response(JSON.stringify({id:'export'}))})
   const ppe={...settings,inspectionInterval:30,inspectionWindow:4,inspectionSamples:32,vestReview:'review' as const}
@@ -36,7 +36,7 @@ test('完整视频导出沿用巡检参数和输入源检测区',async t=>{
   assert.equal(config.inspectionSamples,32)
   assert.equal(config.vestReview,'review')
 })
-test('巡检历史按输入源、执行日期、任务分页查询，独立定位全景及人员照片',async t=>{
+test('着装检测记录按输入源、执行日期、任务分页查询，独立定位全景及人员照片',async t=>{
   let target=''
   t.mock.method(globalThis,'fetch',async (url:unknown)=>{target=String(url);return new Response(JSON.stringify({items:[],total:0}))})
   const base='http://localhost:8000/'

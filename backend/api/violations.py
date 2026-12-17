@@ -22,7 +22,7 @@ def options():
 @router.get('/inspections')
 def inspections(source: str='', date: str='', task_id: str='',
                 page: int=Query(default=1,ge=1), page_size: int=Query(default=30,ge=1,le=100)):
-    """增量1巡检记录。日期按任务本地采集日筛选，汇总覆盖符合条件的全部页。"""
+    """增量 1 着装检测记录。日期按任务本地采集日筛选，汇总覆盖符合条件的全部页。"""
     return manager.evidence.inspections(source,date,task_id,page,page_size)
 
 

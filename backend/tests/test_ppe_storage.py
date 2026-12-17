@@ -1,4 +1,4 @@
-"""按巡检窗口记录统计，只有确认违规才保存证据。"""
+"""按采样窗口记录统计，只有确认违规才保存证据。"""
 import json
 import tempfile
 from pathlib import Path

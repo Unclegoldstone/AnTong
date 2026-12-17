@@ -7,11 +7,11 @@ export function inspectionView(output?: IncrementOutput, saved?: IncrementSnapsh
   let caption = ''
   if (progress) {
     const { status, collected, expected } = progress
-    if (status === 'snapshot') caption = '单图预览 · 不计入巡检'
-    else if (status === 'incomplete' || (ended && status === 'collecting')) caption = `巡检未完成 · ${collected}/${expected} 帧`
+    if (status === 'snapshot') caption = '单图预览 · 不计入着装检测记录'
+    else if (status === 'incomplete' || (ended && status === 'collecting')) caption = `检测未完成 · ${collected}/${expected} 帧`
     else if (status === 'collecting') caption = `正在采样 · ${collected}/${expected} 帧`
-    else if (status === 'completed') caption = `巡检完成 · ${collected}/${expected} 帧`
-    else if (!ended) caption = saved || output?.statistics.length ? '等待下次巡检' : '等待首次巡检'
+    else if (status === 'completed') caption = `检测完成 · ${collected}/${expected} 帧`
+    else if (!ended) caption = saved || output?.statistics.length ? '等待下次检测' : '等待首次检测'
   }
   let snapshot = saved
   if (saved && output && (

@@ -111,7 +111,7 @@ def default_registry():
     registry.register(IncrementService({
         'id': 'increment_001_ppe', 'name': '增量1 · 不规范着装检测', 'version': '4.4.0',
         'category': '工地防护用品', 'metricLabel': '违规人数',
-        'description': '默认每分钟巡检一次，3 秒内均匀采样 15 帧。确认缺少安全帽或反光背心时计为违规并标红，其余人员按合规统计并标绿，包括穿戴证据不足者。',
+        'description': '默认每分钟检测一次着装，3 秒内均匀采样 15 帧。确认缺少安全帽或反光背心时计为违规并标红，其余人员按合规统计并标绿，包括穿戴证据不足者。',
         'requiresRegion': False, 'supportsEvents': False, 'streamProtocol': 'frame_ack_v1',
     }, PPEDetector, lambda: PPEDetector.weights_available() and find_spec('ultralytics') is not None))
     registry.register(IncrementService({
@@ -127,9 +127,9 @@ def default_registry():
         'requiresRegion': True, 'supportsEvents': True, 'streamProtocol': 'frame_ack_v1',
     }, DangerAreaDetector, lambda: all((DANGER_ROOT / 'weights' / name).is_file() for name in ('yolo11m.pt','yolov8n.pt')) and find_spec('ultralytics') is not None))
     registry.register(IncrementService({
-        'id': SPEED, 'name': '增量4 · 车辆区间测速', 'version': '1.0.0',
+        'id': SPEED, 'name': '增量4 · 车辆区间测速', 'version': '1.1.0',
         'category': '车辆跟踪与超速检测', 'metricLabel': '累计超速车辆',
-        'description': '双向跟踪车辆。完整通过两条计时线后按区间均速判断超速，每次超速留存一张区间内抓拍。',
+        'description': '双向跟踪车辆。完整通过两条计时线后按区间均速判断超速，默认每次通行抓拍一张，超速时额外告警。',
         'requiresRegion': True, 'supportsEvents': True, 'streamProtocol': 'frame_ack_v1',
     }, VehicleSpeedDetector, lambda: WEIGHTS.is_file() and find_spec('ultralytics') is not None))
     return registry

@@ -15,7 +15,8 @@ import cv2
 from common.config import DATA, ROOT
 from runtime.configuration import ConfigurationStore
 from runtime.training_capture import TrainingCapture
-from runtime.violation_store import ViolationStore
+from runtime.violation_store import ViolationStore, safe_code
+from runtime.passages import PassageWriter, INCREMENT_ID as SPEED
 from runtime.speakers import speakers
 from common.schemas import IncrementOutput, TaskRequest
 from runtime.services import default_registry
@@ -67,6 +68,7 @@ class Task:
         self.force_snapshot = False
         self.model_versions = {}
         self.violation_records = 0
+        self.passage_writer = None
         self.recording_error = None
         self.training_capture = None
         self.prediction_warning = None
@@ -129,10 +131,15 @@ class Task:
         state['error'] = state['error'] or self.prediction_warning
         return state
 
+    def evidence_status(self):
+        writer = self.passage_writer
+        return {"violation_records": self.violation_records + (writer.violations if writer else 0),
+                "recording_error": self.recording_error or (writer.error if writer else None)}
+
     def snapshot(self):
         with self.lock:
             return {"id": self.id, "status": self.status, "elapsed": round(time.monotonic() - self.started, 2),
-                    "violation_records":self.violation_records, "recording_error":self.recording_error,
+                    **self.evidence_status(),
                     "training_capture": self.capture_snapshot(),
                     "speaker_status": self.speaker_snapshot(),
                     "processed_frames": self.frames, "total_frames": self.metadata["frames"],
@@ -224,6 +231,13 @@ class TaskManager:
             if purpose == 'analysis' and request.collect_training_data and 'increment_001_ppe' in task.model_versions:
                 code = request.source_code or request.input_id or request.source_id
                 task.training_capture = TrainingCapture(self.dataset_root, task.id if '://' in code else code, task.id)
+            if purpose == 'analysis' and request.record_violations:
+                for config in request.selected_algorithms():
+                    if config.incrementId == SPEED and config.vehicleSpeed.autoCleanup:
+                        # 即便暂时没有车辆通过，也按本输入源的设置检查历史照片。
+                        source = safe_code(request.source_code or request.input_id or request.source_id)
+                        task.passage_writer = PassageWriter(self.evidence.passages, config.vehicleSpeed,
+                                                            source, request.input_id)
             self.tasks[task.id] = task
         return task
 
@@ -291,7 +305,7 @@ class TaskManager:
         with task.lock:
             ppe = task.outputs.get('increment_001_ppe')
             if ppe and ppe['sampled'] and (ppe.get('inspection') or {}).get('status') == 'completed':
-                # 慢客户端可能跳过完成帧。每路仅暂存最近一张已编码的巡检图。
+                # 慢客户端可能跳过完成帧。每路仅暂存最近一张已编码的着装检测画面。
                 task.latest_inspection = dict(output=ppe, width=packet['width'], height=packet['height'],
                                               image_base64=packet['image_base64'])
             task.latest_packet = packet
@@ -375,6 +389,11 @@ class TaskManager:
                 # 只有任务结束才排空写入队列，重连、跳转及循环均保留本任务的计数。
                 task.training_capture.close()
             try:
+                if task.passage_writer:
+                    task.passage_writer.close()
+                    task.violation_records += task.passage_writer.violations
+                    task.recording_error = task.recording_error or task.passage_writer.error
+                    task.passage_writer = None
                 self.archive_segment(task, reason)
             except Exception:
                 error = error or '任务结果归档失败，请检查记录目录及磁盘空间'
@@ -451,7 +470,7 @@ class TaskManager:
             try:
                 self.evidence.save(task, None, [IncrementOutput.model_validate(data)], task.media_timestamp_ms, now)
             except Exception as exc:
-                task.recording_error = f'巡检记录保存失败：{exc}'
+                task.recording_error = f'着装检测记录保存失败：{exc}'
 
     def archive_segment(self, task, reason):
         self.close_partial_inspection(task)
@@ -542,7 +561,7 @@ class TaskManager:
                 task.cap = None
             with task.lock:
                 if not task.reconnect_attempt and task.segment_frames:
-                    # 断流前后的跟踪、巡检投票和告警确认窗口彼此独立。
+                    # 断流前后的跟踪、着装检测投票和告警确认窗口彼此独立。
                     self.archive_segment(task, 'disconnected')
                     task.latest_packet = task.latest_inspection = None
                 task.reconnect_attempt += 1
@@ -741,7 +760,7 @@ class TaskManager:
             try:
                 self._capture_sample(task, frame, timestamp, media_timestamp, media_index, occurred_at)
             except Exception as exc:
-                # 采集故障不能让任务重试同一帧或丢失巡检结果。
+                # 采集故障不能让任务重试同一帧或丢失着装检测结果。
                 task.training_capture.abort_submission()
                 logger.warning('Task %s could not enqueue training data (%s)', task.id, type(exc).__name__)
         self.record_alarms(task, results, media_timestamp, occurred_at)
@@ -811,7 +830,7 @@ class TaskManager:
                       "width": preview.shape[1], "height": preview.shape[0],
                       "processed_frames": task.frames, "total_frames": task.metadata["frames"],
                       "duration_s": task.metadata["duration_s"], "source_fps": task.metadata["fps"],
-                      "violation_records":task.violation_records, "recording_error":task.recording_error,
+                      **task.evidence_status(),
                       "training_capture": task.capture_snapshot(),
                       "speaker_status": task.speaker_snapshot(),
                       "processing_ms": inference_ms, "updated_at": datetime.now(timezone.utc).isoformat(),

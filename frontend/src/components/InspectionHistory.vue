@@ -27,7 +27,7 @@ async function load(page = 1, reset = false) {
     applied = query
   } catch (e) {
     result.value = undefined
-    error.value = e instanceof Error ? e.message : '无法读取巡检记录'
+    error.value = e instanceof Error ? e.message : '无法读取着装检测记录'
   } finally { busy.value = false }
 }
 async function viewEvidence(id: string) {
@@ -43,10 +43,10 @@ onMounted(() => load())
 </script>
 
 <template>
-  <section class="inspection-history" aria-label="增量1巡检历史">
+  <section class="inspection-history" aria-label="增量 1 着装检测记录">
     <form class="inspection-filters" @submit.prevent="load(1, true)">
       <label>输入源编号<input v-model.trim="filters.source" placeholder="全部输入源" /></label>
-      <label>巡检执行日<input v-model="filters.date" type="date" /></label>
+      <label>检测日期<input v-model="filters.date" type="date" /></label>
       <label>任务 ID<input v-model.trim="filters.task_id" placeholder="全部任务" /></label>
       <button type="submit" class="primary-button" :disabled="busy">筛选</button>
       <button type="button" class="secondary-button" :disabled="busy" @click="load(result?.page)"><RefreshCw :size="14" />重新加载</button>
@@ -55,18 +55,18 @@ onMounted(() => load())
     <p v-if="busy" role="status" class="inspection-intro">正在读取记录…</p>
     <template v-if="result">
       <div class="inspection-summary">
-        <span>完成巡检 <b>{{ result.totals.completed }}</b> 次</span>
+        <span>已完成 <b>{{ result.totals.completed }}</b> 次</span>
         <span>未完成 <b>{{ result.totals.incomplete }}</b> 次</span>
         <span>发现违规 <b>{{ result.totals.violating_inspections }}</b> 次</span>
-        <span>累计检查 <b>{{ result.totals.total_people }}</b> 人次</span>
+        <span>累计检测 <b>{{ result.totals.total_people }}</b> 人次</span>
         <span>合规 <b>{{ result.totals.compliant }}</b> 人次</span>
         <span>违规 <b>{{ result.totals.improper_attire }}</b> 人次</span>
       </div>
-      <p class="inspection-intro">按执行日筛选。实采不足 8 帧或最后一个采样时段无画面时，巡检未完成，不计入人数汇总。同一人在不同巡检中分别计数。两项均缺只计 1 人。未判违规的人员均按合规统计，包括证据不足者。点击任务 ID 可筛选该任务。</p>
+      <p class="inspection-intro">按检测日期筛选。采样不足 8 帧或最后一个采样时段无画面时，本轮检测标为未完成，不计入人数汇总。同一人在不同轮次分别计数，同一轮内同时缺少安全帽和反光背心只计 1 人。未判违规的人员均按合规统计，包括证据不足者。点击任务 ID 可筛选该任务。</p>
       <div v-if="result.items.length" class="inspection-scroll">
-        <table aria-label="巡检明细">
+        <table aria-label="着装检测明细">
           <thead><tr>
-            <th>执行时间 / 视频位置</th><th>输入源 / 任务 ID</th><th>采样帧</th>
+            <th>检测时间 / 视频位置</th><th>输入源 / 任务 ID</th><th>采样帧</th>
             <th v-for="(label, key) in columns" :key="key">{{ label }}</th><th>证据</th>
           </tr></thead>
           <tbody>
@@ -86,7 +86,7 @@ onMounted(() => load())
           </tr></tfoot>
         </table>
       </div>
-      <p v-else class="inspection-empty">暂无符合条件的巡检记录</p>
+      <p v-else class="inspection-empty">暂无符合条件的着装检测记录</p>
       <div class="inspection-pagination">
         <button class="secondary-button" type="button" :disabled="busy || result.page <= 1" @click="load(result.page - 1)"><ChevronLeft :size="14" />上一页</button>
         <span>共 {{ result.total }} 条 · {{ result.page }} / {{ pages }}</span>

@@ -1,4 +1,4 @@
-"""一次巡检内的人员关联与分部位投票。每个巡检窗口使用独立实例。"""
+"""单轮着装检测中的人员关联与分部位投票。每个采样窗口使用独立实例。"""
 from dataclasses import dataclass, field
 import math
 
@@ -127,7 +127,7 @@ class Inspection:
     def __init__(self, min_votes=8, ratio=.90, strong_conflict=.75, interval_ms=200.):
         if (min_votes < 1 or not .5 < ratio <= 1 or not 0 < strong_conflict <= 1
                 or not math.isfinite(interval_ms) or interval_ms <= 0):
-            raise ValueError("请检查巡检有效票数、比例、冲突阈值和采样间隔")
+            raise ValueError("请检查有效票数、比例、冲突阈值和采样间隔")
         self.min_votes = min_votes
         self.ratio = ratio
         self.strong_conflict = strong_conflict
@@ -139,7 +139,7 @@ class Inspection:
     def update(self, timestamp_ms: float, observations: list[Observation]) -> list[Decision]:
         """只返回当前帧的人，顺序与传入的观测一致。汇报时使用窗口末次返回值。"""
         if not math.isfinite(timestamp_ms) or (self._last_ms is not None and timestamp_ms <= self._last_ms):
-            raise ValueError("巡检采样时间必须严格递增")
+            raise ValueError("着装检测的采样时间必须严格递增")
         boxes = [tuple(map(float, item.box)) for item in observations]
         for (l, t, r, b), item in zip(boxes, observations):
             if not (all(map(math.isfinite, (l, t, r, b))) and r > l and b > t

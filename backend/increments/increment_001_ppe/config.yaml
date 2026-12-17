@@ -1,4 +1,4 @@
-# 模型进程内共享。人员轨迹及票数仅在单路、单次巡检内保留。
+# 模型进程内共享。人员轨迹及票数仅在同一路输入的单个采样窗口内保留。
 person_weights: weights/antong_person_1215.pt
 ppe_weights: weights/best.pt
 device: auto

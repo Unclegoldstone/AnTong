@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { normalizeSettings, validateSettings, normalizedRect, annotationClasses } from '../src/lib.ts'
 
 const defaults=normalizeSettings({incrementId:'increment_001_ppe',threshold:.25,sampleFps:25,duration:0})
-test('每分钟巡检 3 秒 15 帧，旧版逐帧开关自动迁移',()=>{
+test('每分钟检测一次，3 秒采样 15 帧，旧版逐帧开关自动迁移',()=>{
   const config=normalizeSettings({incrementId:'increment_001_ppe',threshold:.25,sampleFps:25,duration:0,snapshotInterval:0})
   assert.equal(config.inspectionInterval,60)
   assert.equal(config.inspectionWindow,3)

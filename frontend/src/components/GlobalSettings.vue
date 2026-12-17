@@ -43,12 +43,12 @@ defineExpose({ open })
   <dialog ref="dialog" class="modal global-settings-modal">
     <form @submit.prevent="save" @input="saved=false">
       <div class="modal-heading"><h2><Settings2 :size="19" />全局设置</h2><button type="button" class="icon-button" aria-label="关闭全局设置" @click="dialog?.close()"><X :size="18" /></button></div>
-      <label class="modal-label" for="evidence-directory">巡检与违规记录保存位置</label>
+      <label class="modal-label" for="evidence-directory">着装检测、车辆通行与违规记录保存位置</label>
       <input id="evidence-directory" v-model="directory" :disabled="busy || !real || runningCount > 0" placeholder="例如 D:\AnTongRecords" autocomplete="off" />
-      <p class="modal-hint">填写后端主机上的完整目录。保存后，巡检历史与违规记录都切换至新目录，原目录记录保留在原处。</p>
+      <p class="modal-hint">填写后端主机上的完整目录。保存后，着装检测、车辆通行与违规记录都切换至新目录，原目录记录保留在原处。</p>
       <label class="modal-label" for="dataset-directory">训练数据保存位置</label>
       <input id="dataset-directory" v-model="datasetDirectory" :disabled="busy || !real || runningCount > 0" placeholder="例如 D:\AnTongDatasets" maxlength="2048" autocomplete="off" />
-      <p class="modal-hint">请使用独立目录。各输入源单独开启采集后，按源编号和日期保存整帧原图与预测文件。磁盘剩余空间不足 5 GiB 时自动停止采集，巡检继续运行。</p>
+      <p class="modal-hint">请使用独立目录。各输入源单独开启采集后，按源编号和日期保存整帧原图与预测文件。磁盘剩余空间不足 5 GiB 时自动停止采集，视频分析继续运行。</p>
       <p v-if="runningCount" class="modal-hint">请先停止所有分析任务，再修改目录。</p>
       <p v-if="error" class="global-settings-error" role="alert">{{ error }}</p>
       <p v-if="saved" role="status">设置已保存</p>

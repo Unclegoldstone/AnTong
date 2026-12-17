@@ -1,0 +1,133 @@
+"""通行存储、查询、清理和共享照片回归。"""
+import csv
+from datetime import datetime
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import cv2
+from fastapi.testclient import TestClient
+import numpy as np
+
+from common.schemas import TaskRequest, Settings
+from increments.increment_004_vehicle_speed.inference import INCREMENT_ID, VehicleSpeedDetector
+from runtime.manager import TaskManager
+from runtime.violation_store import ViolationStore
+from main import app
+
+
+class PassageTests(TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.manager = TaskManager(self.root, ocr=Mock(read=Mock(return_value={'value':'2026-12-16T11:30:00'})))
+        self.store = self.manager.evidence
+        self.archive = self.store.passages
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        self.addCleanup(self.manager.shutdown)
+        for target in ['api.passages.manager','api.violations.manager']:
+            mock = patch(target, self.manager)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.url = '/api/v1/vehicle-passages'
+        self.manager.video = lambda _: (Path(__file__),dict(name='road.mp4', frames=1000, fps=25,duration_s=40))
+        self.detector = VehicleSpeedDetector()
+        self.manager.registry.get(INCREMENT_ID)._model = self.detector
+
+    def drive(self, mode='all', source='north', enabled=True, reference='test', reverse=False, speed=36):
+        settings = Settings(incrementId=INCREMENT_ID,vehicleSpeed=dict(
+            length=40,width=10,maxSpeed=30,captureMode=mode,imageQuality=84,
+            points=[(.1,.9),(.9,.9),(.9,.1),(.1,.1)]))
+        task = self.manager.create(TaskRequest(settings=settings, source_id='video',input_id=reference,
+            source_name='=Station',source_code=source,record_violations=enabled))
+        image = np.zeros((400,800,3),np.uint8)
+        for i in range(66):
+            y = 32-i*.5 if reverse else i*.5
+            self.detector.predict = lambda *_: [(160,320-8*y,240,360-8*y,1,.86)]
+            t = i*1800/speed
+            self.manager.analyze_frame(task,image,t,t,i)
+            task.frames += 1
+        self.manager.finish(task)
+        self.assertIsNone(task.recording_error)
+        return task
+
+    def test_both_directions_queries_csv_and_shared_file(self):
+        self.assertEqual(self.drive(reverse=True,speed=30).violation_records,0)
+        self.assertEqual(self.drive(source='south').violation_records,1)
+        page = self.client.get(self.url,params={'page_size':1}).json()
+        self.assertEqual(page['totals'],dict(total=2,normal=1,overspeed=1,average=33,maximum=36,rate=50))
+        self.assertEqual(len(page['items']),1)
+        query = dict(start='2026-12-16T11:30',end='2026-12-16T11:31',source='north',
+                     status='normal',direction='far_to_near')
+        normal, = self.client.get(self.url,params=query).json()['items']
+        self.assertEqual(normal['speed_kmh'],30)
+        self.assertEqual(normal['photo_status'],'saved')
+        self.assertLess(normal['video_seconds'],normal['confirmation_seconds'])
+        response = self.client.get(self.url+'/'+normal['id']+'/image?download=true')
+        self.assertIn('attachment',response.headers['content-disposition'])
+        frame = cv2.imdecode(np.frombuffer(response.content,np.uint8),1)
+        self.assertGreater(frame[:,:,1].max(),180)
+        # JPEG 有色度子采样，验证绿框和文字区域中的主色，不按单个噪声像素判定。
+        green = (frame[:,:,1].astype(int)-frame[:,:,2].astype(int)) > 70
+        self.assertGreater(green.sum(), 200)
+        violation, = self.store.query()['items']
+        self.assertEqual(violation['image_quality'],84)
+        self.assertEqual(self.client.get('/api/v1/violations/'+violation['id']+'/image').content,
+                         self.archive.image(violation['id']).read_bytes())
+        self.assertEqual(len(list(self.root.rglob('*.jpg'))),2)
+        csv_data = self.client.get(self.url+'/export.csv',params=query).content.decode('utf-8-sig')
+        header,row = list(csv.reader(StringIO(csv_data)))
+        self.assertEqual(row[0],normal['id'])
+        self.assertEqual(row[2],"'=Station")
+        self.assertEqual(self.client.get(self.url,params=dict(start=query['end'],end=query['start'])).status_code,422)
+        self.assertEqual(self.client.get(self.url,params=dict(direction='bad')).status_code,422)
+        self.assertEqual(self.client.get(self.url+'/invalid/image').status_code,404)
+
+    def test_empty_browser_filters_and_clear(self):
+        filters = {'start':'','end':'','status':'','direction':'','source':''}
+        self.assertEqual(self.client.get(self.url,params=filters).json()['totals']['total'],0)
+        self.assertEqual(self.client.get(self.url+'/export.csv',params=filters).status_code,200)
+        self.assertEqual(self.client.get(self.url,params={'start':'invalid'}).status_code,422)
+
+    def test_modes(self):
+        self.drive('overspeed',speed=27)
+        self.drive('overspeed')
+        self.drive('none')
+        self.drive(enabled=False)
+        rows = self.archive.query({})['items']
+        self.assertCountEqual([r['photo_status'] for r in rows],['disabled','saved','disabled'])
+        self.assertEqual(len(list(self.root.rglob('*.jpg'))),1)
+        self.assertEqual(self.store.query()['total'],2)
+
+    def test_cleaner_runs_only_on_enabled_analysis(self):
+        settings = Settings(incrementId=INCREMENT_ID, vehicleSpeed=dict(
+            points=[(0,1),(1,1),(1,0),(0,0)], autoCleanup=True))
+        with patch.object(self.archive, 'expire') as cleanup:
+            for enabled, purpose in [(False,'analysis'), (True,'export'), (True,'analysis')]:
+                req = TaskRequest(source_id='video',input_id='cameraA',source_code='north',
+                                  record_violations=enabled,settings=settings)
+                task = self.manager.create(req,purpose=purpose)
+                self.manager.finish(task)
+                if not enabled or purpose == 'export':
+                    cleanup.assert_not_called()
+            cleanup.assert_called_once()
+            self.assertEqual(cleanup.call_args.args[:2],('north','cameraA'))
+
+    def test_retention_and_rebuild(self):
+        self.drive()
+        self.drive(reference='other',speed=28)
+        row, = self.archive.query(dict(status='overspeed'))['items']
+        self.archive.expire('north','test',datetime.fromisoformat('2000-01-01T00:00:00+08:00'))
+        self.assertTrue(self.archive.image(row['id']).exists())
+        self.archive.expire('north','test',datetime.fromisoformat('2099-01-01T00:00:00+08:00'))
+        self.assertEqual(len(list(self.root.rglob('*.jpg'))),1)
+        self.assertEqual(self.client.get(self.url+'/'+row['id']+'/image').status_code,404)
+        self.store.db.unlink()
+        rebuilt = ViolationStore(self.store.root)
+        self.assertEqual(rebuilt.passages.query({})['totals']['total'],2)
+        self.assertEqual(rebuilt.query()['items'][0]['photo_status'],'expired')
+        self.assertIsNone(rebuilt.query()['items'][0]['image_path'])

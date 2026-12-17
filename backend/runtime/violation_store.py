@@ -1,5 +1,5 @@
-"""从违规证据 JSON、按日巡检记录 JSONL 和旧版巡检 JSON 重建 SQLite 检索索引。"""
-from datetime import datetime, timedelta
+"""从违规证据 JSON、按日保存的着装检测记录 JSONL 和旧版着装检测 JSON 重建 SQLite 检索索引。"""
+from datetime import datetime
 from contextlib import contextmanager
 import hashlib
 import json
@@ -11,10 +11,8 @@ import sqlite3
 import threading
 from uuid import uuid4
 import cv2
-import numpy as np
-from common.schemas import VideoDisplaySettings
-from increments.increment_004_vehicle_speed.inference import INCREMENT_ID as SPEED, vehicle
-from runtime.video_export import AnnotationRenderer
+from increments.increment_004_vehicle_speed.inference import INCREMENT_ID as SPEED
+from runtime.passages import PassageArchive, PassageWriter
 from common.time_ocr import TimestampOCR, parse_overlay_time
 
 PPE = 'increment_001_ppe'
@@ -123,7 +121,11 @@ class ViolationStore:
             db.execute('CREATE INDEX IF NOT EXISTS inspection_tasks ON inspections(task_id,saved_at)')
             empty = not db.execute('SELECT 1 FROM records LIMIT 1').fetchone() and not db.execute(
                 'SELECT 1 FROM inspections LIMIT 1').fetchone()
+        self.passages = PassageArchive(self)
         if empty:
+            with self.connect() as db:
+                if db.execute('SELECT 1 FROM passages LIMIT 1').fetchone():
+                    return
             self.rebuild_index()
 
     @contextmanager
@@ -172,6 +174,7 @@ class ViolationStore:
 
     def rebuild_index(self):
         with self.lock, self.connect() as db:
+            self.passages.rebuild(db)
             for path in self.root.glob('*/*/inspections/history.jsonl'):
                 try:
                     with self.contained(path).open('rb') as archive:
@@ -185,7 +188,7 @@ class ViolationStore:
                                 continue
                 except (OSError, ValueError):
                     continue
-            # 保留旧版逐轮 JSON 和含巡检摘要的违规证据。
+            # 保留旧版逐轮 JSON 和含着装检测摘要的违规证据。
             for path in self.root.glob('*/*/*/*.json'):
                 try:
                     record = json.loads(self.contained(path).read_text(encoding='utf-8'))
@@ -217,14 +220,14 @@ class ViolationStore:
         if status == 'completed':
             values = {m.key:m.value for m in output.statistics}
             if values.get('unknown', 0) < 0 or values['compliant'] < 0:
-                raise ValueError('巡检统计与人数不一致')
+                raise ValueError('着装检测统计与人数不一致')
             _merge_unknown(values)
             counts = {key:values[key] for key in COUNTS}
             if (min(counts.values()) < 0 or
                     counts['total_people'] != counts['improper_attire'] + counts['compliant'] or
                     counts['improper_attire'] != counts['no_helmet'] + counts['no_vest'] - counts['both_missing'] or
                     counts['both_missing'] > min(counts['no_helmet'], counts['no_vest'])):
-                raise ValueError('巡检统计与人数不一致')
+                raise ValueError('着装检测统计与人数不一致')
         # 跳转、循环和不同任务各有自己的窗口。重复接收同一轮结果时幂等。
         start = inspection.get('window_start_ms')
         key = [task.id, task.cycle_index, task.segment_index,
@@ -244,7 +247,7 @@ class ViolationStore:
             dest = path.with_name(path.stem + name + '.jpg')
             ok, encoded = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 95])
             if not ok:
-                raise ValueError('巡检证据编码失败')
+                raise ValueError('着装检测证据编码失败')
             with dest.open('xb') as file:
                 created.append(dest)
                 file.write(encoded.tobytes())
@@ -254,7 +257,7 @@ class ViolationStore:
         w = frame.shape[1]
         overview = frame.copy()
         if len(output.annotations) != record['inspection_summary']['statistics']['improper_attire']:
-            raise ValueError('巡检违规人数与证据框不一致')
+            raise ValueError('着装违规人数与证据框数量不一致')
         for index, box in enumerate(output.annotations):
             left, top, right, bottom = crop_bounds(box.coordinates, frame.shape)
             crop = frame[top:bottom, left:right]
@@ -282,44 +285,48 @@ class ViolationStore:
                     outputs = [out for out in outputs if out is not ppe]
                     summary = None
                 elif not triggers(ppe):
-                    # 无违规和未完成巡检共用每路每天一份日志，追加失败时回滚索引。
+                    # 无违规和未完成的着装检测记录共用每路每天一份日志，追加失败时回滚索引。
                     self._index_inspection(db, summary)
                     self._append_inspection(summary)
                     summary = None
-        regular = [out for out in outputs if out.increment_id != SPEED]
-        records = self._save_violations(task, frame, regular, media_ms, occurred_at, summary)
+        records = []
         for out in outputs:
-            if out.increment_id != SPEED:
+            if out.increment_id != SPEED or not getattr(out, '_passages', None):
                 continue
-            for alarm in out.alarms:
-                photo = out._captures.get(alarm.target_id)
-                if photo is None:
-                    task.recording_error = '超速已确认，但未取得区间内真实画面，未保存抓拍'
-                    continue
-                # 告警保留确认帧时间，证据使用区间内抓拍帧的位置和原始框。
-                delay = out.timestamp_ms - photo.timestamp_ms
-                position = max(0., media_ms - delay)
-                label = (f'区间 {alarm.section_speed_kmh:.2f} km/h · 限速 {alarm.speed_limit_kmh:g}'
-                         f' · 超 {alarm.excess_kmh:.2f} km/h')
-                mark = vehicle(alarm.target_id, photo.box, photo.score, label, True)
-                evidence = out.model_copy(update=dict(annotations=[mark], alarms=[alarm],
-                    timestamp_ms=photo.timestamp_ms, frame_id=photo.frame_id, media_timestamp_ms=position))
-                original = cv2.imdecode(np.frombuffer(photo.jpeg, np.uint8), cv2.IMREAD_COLOR)
-                records.extend(self._save_violations(task, original, [evidence], position, occurred_at,
-                                                     None, capture_delay=delay))
-        return records
+            if not task.request.record_violations or getattr(task, 'force_snapshot', False):
+                continue
+            request = task.request
+            config = next(c for c in request.selected_algorithms() if c.incrementId == SPEED)
+            source = safe_code(request.source_code or request.input_id or request.source_id)
+            # 复制当前片段和轮次，后台写入不读取持续变化的任务状态。
+            context = dict(source_code=source, source_name=request.source_name or source,
+                source_type=request.source_type, source_id=request.source_id, input_id=request.input_id,
+                source_file=task.metadata.get('name'), task_id=task.id, cycle_index=task.cycle_index,
+                segment_index=task.segment_index, model_version=task.model_versions.get(SPEED),
+                settings=config.model_dump(mode='json'), height=frame.shape[0], width=frame.shape[1])
+            if hasattr(task, 'passage_writer') and task.passage_writer is None:
+                task.passage_writer = PassageWriter(self.passages, config.vehicleSpeed, source, request.input_id)
+            for passage in out._passages:
+                job = dict(context=context, out=out, passage=passage, photo=out._captures.get(passage.target_id),
+                           config=config.vehicleSpeed, media_ms=media_ms, occurred_at=occurred_at, ocr_roi=request.ocr_roi)
+                if getattr(task, 'passage_writer', None):
+                    task.passage_writer.submit(job)
+                else:
+                    # 工具直接调用存储时没有任务生命周期，返回前完成写入。
+                    record = self.passages.write(**job)
+                    if record['categories']:
+                        records.append(record['id'])
+        regular = [out for out in outputs if out.increment_id != SPEED]
+        return records + self._save_violations(task, frame, regular, media_ms, occurred_at, summary)
 
-    def _save_violations(self, task, frame, outputs, media_ms, occurred_at, summary, capture_delay=0):
+    def _save_violations(self, task, frame, outputs, media_ms, occurred_at, summary):
         candidates = [(out, triggers(out)) for out in outputs]
         candidates = [(out, kinds) for out, kinds in candidates if kinds]
         if not candidates:
             return []
         timestamp = self.ocr.read(frame, task.request.ocr_roi)
         overlay = parse_overlay_time(timestamp.get('value') or '')
-        saved = datetime.fromisoformat(occurred_at) - timedelta(milliseconds=capture_delay)
-        if candidates[0][0].increment_id == SPEED:
-            display = VideoDisplaySettings(confidence=False, ids=False, lineWidth=max(2, frame.shape[1]/480))
-            frame = AnnotationRenderer(display).render(frame, outputs)
+        saved = datetime.fromisoformat(occurred_at)
         if overlay:
             date, clock = overlay.strftime('%Y-%m-%d'), overlay.strftime('%H-%M-%S')
         elif task.request.source_type == 'camera':
@@ -354,9 +361,6 @@ class ViolationStore:
                 values = {m.key:m.value for m in output.statistics}
                 keys = ('person','intrusion_person') if output.increment_id == DANGER else ('improper_attire',)
                 tag = '-'.join(str(values.get(key,0)) for key in keys)
-                if output.increment_id == SPEED:
-                    alarm = output.alarms[0]
-                    tag = f'{alarm.target_id}-{alarm.section_speed_kmh:.2f}kmh'
                 folder = self.contained(f'{source_code}/{date}/{safe_code(output.increment_id)}')
                 folder.mkdir(parents=True, exist_ok=True)
                 stem = f'{clock}_[{tag}]'
@@ -441,11 +445,11 @@ class ViolationStore:
         return {'items':items,'total':total,'page':page,'page_size':page_size}
 
     def inspections(self, source='', date='', task_id='', page=1, page_size=30):
-        """统计口径为成功巡检的人次。未完成记录保留，但不计入人数和违规巡检数。"""
+        """仅统计已完成的着装检测人次。保留未完成的记录，但不计入人数和发现违规的检测次数。"""
         filters = {k:v for k,v in (('source_code', source), ('date', date), ('task_id', task_id)) if v}
         where = ' WHERE ' + ' AND '.join(k+'=?' for k in filters) if filters else ''
         params = list(filters.values())
-        # 聚合覆盖所有匹配页。旧记录可能含有上轮缓存，未完成的巡检不贡献人次。
+        # 聚合覆盖所有匹配页。旧记录可能含有上轮缓存，未完成的检测不计入人次。
         sums = ','.join(
             f"COALESCE(SUM(CASE WHEN completed THEN json_extract(summary,'$.statistics.{k}') END),0) AS {k}"
             for k in (*COUNTS, 'unknown'))

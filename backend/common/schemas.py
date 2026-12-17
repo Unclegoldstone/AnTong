@@ -152,6 +152,10 @@ class VehicleSpeedSettings(BaseModel):
     length: float = Field(default=42, gt=0, le=10000)
     width: float = Field(default=10, gt=0, le=1000)
     maxSpeed: float = Field(default=30, gt=0, le=500, multiple_of=.01)
+    captureMode: Literal["all", "overspeed", "none"] = "all"
+    imageQuality: int = Field(default=90, ge=1, le=100)
+    autoCleanup: bool = False
+    retentionDays: int = Field(default=30, ge=1, le=3650)
 
     @model_validator(mode="after")
     def validate_points(self):
@@ -192,7 +196,7 @@ class Settings(BaseModel):
         if self.incrementId == "increment_004_vehicle_speed" and "threshold" not in self.model_fields_set:
             self.threshold = .1
         if self.inspectionWindow > self.inspectionInterval:
-            raise ValueError("巡检周期不能小于采样窗口")
+            raise ValueError("检测周期不能小于采样窗口")
         if self.inspectionSamples > self.inspectionWindow * 15:
             raise ValueError("采样频率不能超过每秒 15 帧")
         if self.roi:

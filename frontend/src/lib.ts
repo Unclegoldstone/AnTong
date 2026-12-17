@@ -2,7 +2,7 @@ import type { AlarmRecord, Box, Settings, Source, Stats, Metric, TrackerSettings
 
 export const inspectionDefaults = { personConfidence: .6, inspectionInterval: 60, inspectionWindow: 3, inspectionSamples: 15, vestReview: 'auto' } as const
 
-// 旧快照间隔控制单帧检测。已有输入源也从标准巡检周期开始，避免意外高频推理。
+// 旧快照间隔控制单帧检测。已有输入源也从默认检测周期开始，避免意外高频推理。
 export function normalizeSettings(s: Settings): Settings & { personConfidence: number; tracker: TrackerSettings; confirmation: ConfirmationSettings; inspectionInterval: number; inspectionWindow: number; inspectionSamples: number; fireSmoke: FireSmokeSettings; dangerArea: DangerAreaSettings } {
   const { snapshotInterval: _legacy, ...rest } = s
   return { ...rest,
@@ -11,7 +11,8 @@ export function normalizeSettings(s: Settings): Settings & { personConfidence: n
     inspectionSamples: s.inspectionSamples ?? inspectionDefaults.inspectionSamples,
     vestReview: s.vestReview ?? inspectionDefaults.vestReview,
     personConfidence: s.personConfidence ?? inspectionDefaults.personConfidence,
-    vehicleSpeed: { length: 42, width: 10, maxSpeed: 30, points: [], ...s.vehicleSpeed },
+    vehicleSpeed: { length: 42, width: 10, maxSpeed: 30, points: [],
+      captureMode: 'all', imageQuality: 90, autoCleanup: false, retentionDays: 30, ...s.vehicleSpeed },
     dangerArea: { model: 'yolo11m', regions: [], confirm: .5, recover: 1, lost: 1, cooldown: 3, ...s.dangerArea }, fireSmoke: { interval: .2, fire_window: 2, fire_ratio: .4, smoke_confidence: .35, fire_fast_confidence: .5, smoke_window: 3, smoke_ratio: .7, end_after: 5, ...s.fireSmoke },
     tracker: { track_high_thresh: .25, track_low_thresh: .1, new_track_thresh: .25, track_buffer: 30, match_thresh: .8, fuse_score: true, ...s.tracker },
     confirmation: { window: 1, min_samples: 3, ratio: .8, min_span: .3, stale: 1.5, lost_timeout: 2, ...s.confirmation },
@@ -34,9 +35,9 @@ export function validateSettings(s: Settings, requiresRegion = false): string | 
   const inRange = (v: number, min: number, max: number) => Number.isFinite(v) && v >= min && v <= max
   if (s.incrementId === 'increment_001_ppe') {
     const { inspectionInterval: interval, inspectionWindow: window, inspectionSamples: samples } = config
-    if (!inRange(interval, 3, 3600)) return '巡检周期应为 3 至 3600 秒'
+    if (!inRange(interval, 3, 3600)) return '检测周期应为 3 至 3600 秒'
     if (!inRange(window, 1, 15)) return '采样窗口应为 1 至 15 秒'
-    if (interval < window) return '巡检周期不能小于采样窗口'
+    if (interval < window) return '检测周期不能小于采样窗口'
     if (!Number.isInteger(samples) || !inRange(samples, 8, 60)) return '每次采样帧数应为 8 至 60 的整数'
     if (samples > 15 * window) return '采样频率不能超过每秒 15 帧，请减少帧数或延长采样窗口'
     if (!['auto', 'base', 'review'].includes(config.vestReview ?? '')) return '请选择反光背心复核方式'
@@ -69,6 +70,9 @@ export function validateSettings(s: Settings, requiresRegion = false): string | 
     const road = config.vehicleSpeed!
     if (!(road.length > 0 && road.length <= 10000 && road.width > 0 && road.width <= 1000)) return '请填写有效的路长和路宽（米）'
     if (!(road.maxSpeed > 0 && road.maxSpeed <= 500) || Math.abs(road.maxSpeed*100 - Math.round(road.maxSpeed*100)) > 1e-6) return '限速应大于 0 且不超过 500 km/h，最多两位小数'
+    if (!['all','overspeed','none'].includes(road.captureMode)) return '请选择车辆抓拍模式'
+    if (!Number.isInteger(road.imageQuality) || !inRange(road.imageQuality,1,100)) return '图片质量应为 1 至 100 的整数'
+    if (!Number.isInteger(road.retentionDays) || !inRange(road.retentionDays,1,3650)) return '照片保留天数应为 1 至 3650 的整数'
     return roadIssue(road.points)
   }
   if (requiresRegion && s.incrementId !== 'increment_003_danger_area' && !s.roi) return '请先在视频画面中绘制检测区域'
@@ -118,11 +122,11 @@ export function csvCell(value: unknown): string {
 export function statsCsv(source: Source, increment: string, stats: Stats, mode: string, metrics: Metric[] = []): string {
   const inspection = metrics.some(m => m.key === 'improper_attire') && metrics.some(m => m.key === 'total_people')
   const scope = (metric: Metric) => {
-    if (inspection) return '本次巡检'
+    if (inspection) return '本次检测'
     return metric.scope === 'task_total' ? '任务级' : metric.scope === 'cycle_total' ? '本轮' : metric.scope === 'segment_total' ? '本片段' : '当前帧'
   }
   return '\uFEFF' + [
-    ['输入源', '模型增量', '模式', inspection ? '本次巡检违规人数' : '当前数量', '累计人数', '事件数', '已分析帧', '更新时间', ...metrics.map(m => m.name + '（' + m.unit + ' / ' + scope(m) + '）')],
+    ['输入源', '模型增量', '模式', inspection ? '本次检测违规人数' : '当前数量', '累计人数', '事件数', '已分析帧', '更新时间', ...metrics.map(m => m.name + '（' + m.unit + ' / ' + scope(m) + '）')],
     [source.name, increment, mode, stats.current, stats.total ?? '未提供', stats.events ?? '未提供', stats.frames, stats.updatedAt ?? '尚无结果', ...metrics.map(m => m.value)],
   ].map(row => row.map(csvCell).join(',')).join('\r\n')
 }
@@ -138,7 +142,7 @@ export const annotationClasses = [
   { key: 'danger_zone', name: '危险区域' }, { key: 'danger_person', name: '区域检测人员' }, { key: 'intrusion_person', name: '入侵人员' },
   { key: 'fire', name: '明火' }, { key: 'smoke', name: '烟雾' },
 ]
-// 巡检按人员显示，旧版装备分类仅供历史数据使用。
+// 着装检测按人员显示，旧版装备分类仅供历史数据使用。
 // Explicit classNames still support immutable historical evidence.
 export function annotationOptions(incrementIds?: string[], classNames?: string[]): {key:string;name:string}[] {
   if (classNames) return [...new Set(classNames)].map(key => ({key,name:annotationClasses.find(c => c.key === key)?.name || key}))

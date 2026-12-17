@@ -1,4 +1,4 @@
-"""巡检内的投票、人员关联与失配回归，无需模型、GPU 或录像。"""
+"""单轮着装检测中的投票、人员关联与失配回归，无需模型、GPU 或录像。"""
 import unittest
 
 from increments.increment_001_ppe.inspection import Inspection, Observation

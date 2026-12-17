@@ -33,7 +33,7 @@ test('采样中、样本不足不生成新快照，后台恢复后仅显示有�
   assert.equal(resumed.snapshot,undefined)
   assert.equal(resumed.statistics,complete.statistics)
 })
-test('增量1完成巡检时保留证据不足人员的合规绿框及原始穿戴证据',()=>{
+test('增量1完成着装检测时保留证据不足人员的合规绿框及原始穿戴证据',()=>{
   const frame=output('increment_001_ppe',8,true)
   frame.inspection={status:'completed',collected:8,expected:15}
   frame.statistics=Object.entries({total_people:1, compliant:1, improper_attire:0, no_helmet:0, no_vest:0, both_missing:0})
@@ -46,21 +46,21 @@ test('增量1完成巡检时保留证据不足人员的合规绿框及原始穿�
   assert.deepEqual(view.statistics,frame.statistics)
 })
 
-test('前端区分等待首次巡检、初次结果和下一次巡检',()=>{
+test('前端区分等待首次检测、初次结果和下一次检测',()=>{
   const frame=output('increment_001_ppe',1,false)
   frame.inspection={status:'waiting',collected:0,expected:15}
   frame.statistics=[]
-  assert.equal(inspectionView(frame).caption,'等待首次巡检')
+  assert.equal(inspectionView(frame).caption,'等待首次检测')
   const complete=output('increment_001_ppe',8,true)
   complete.inspection={status:'completed',collected:8,expected:15}
   const last=refreshSnapshots({},packet([complete]),'proof').increment_001_ppe!
-  assert.match(inspectionView(complete,last).caption,/巡检完成 · 8\/15 帧/)
-  assert.equal(inspectionView(frame,last).caption,'等待下次巡检')
+  assert.match(inspectionView(complete,last).caption,/检测完成 · 8\/15 帧/)
+  assert.equal(inspectionView(frame,last).caption,'等待下次检测')
   assert.equal(inspectionView(frame,last,'finished').caption,'')
   // 采到 14 帧但缺少窗口最后一个时段。前端按后端结论保留上一次完成的结果。
   const missingEnd={...frame,inspection:{status:'incomplete' as const,collected:14,expected:15}}
   const incomplete=inspectionView(missingEnd,last)
-  assert.match(incomplete.caption,/巡检未完成 · 14\/15 帧/)
+  assert.match(incomplete.caption,/检测未完成 · 14\/15 帧/)
   assert.equal(incomplete.snapshot,last)
   assert.deepEqual(incomplete.statistics,last.output.statistics)
 })
@@ -88,7 +88,7 @@ test('快照复制统计与标记，后续输出修改不污染已保存快照',
   assert.equal(result.ppe!.output.annotations[0]!.coordinates[0],.1)
   assert.equal(result.ppe!.output.statistics[0]!.value,0)
 })
-test('跳过完成帧后使用服务器补发的巡检图，循环重播时清除', () => {
+test('跳过完成帧后使用服务器补发的着装检测画面，循环重播时清除', () => {
   const done = output('increment_001_ppe', 70, true)
   done.inspection = { status:'completed', collected:15, expected:15 }
   done.sample_media_timestamp_ms = 2800

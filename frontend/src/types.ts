@@ -66,10 +66,14 @@ export interface DangerAreaSettings {
   cooldown: number
 }
 export interface Settings {
-  vehicleSpeed?: { points: [number, number][]; length: number; width: number; maxSpeed: number }
+  vehicleSpeed?: {
+    points: [number, number][]; length: number; width: number; maxSpeed: number
+    captureMode: 'all' | 'overspeed' | 'none'
+    imageQuality: number; autoCleanup: boolean; retentionDays: number
+  }
   dangerArea?: DangerAreaSettings
   incrementId: string
-  /** 旧版单帧快照字段。升级为巡检配置后不再提交此字段。 */
+  /** 旧版单帧快照字段。升级为定期检测配置后不再提交此字段。 */
   snapshotInterval?: number
   inspectionInterval?: number
   inspectionWindow?: number
@@ -353,7 +357,25 @@ export interface InspectionPage {
   page_size: number
   totals: InspectionCounts & { completed: number; incomplete: number; violating_inspections: number }
 }
+export interface PassageFilters {
+  source: string; start: string; end: string; status: string; direction: string
+}
+export interface PassageRow {
+  id: string; source_code: string; source_name: string; target_id: string
+  passed_at: string; time_source: 'ocr' | 'system'; confirmation_seconds: number | null
+  video_seconds: number | null; direction: 'near_to_far' | 'far_to_near'
+  distance_m: number; elapsed_s: number; speed_kmh: number; limit_kmh: number
+  overspeed: boolean; excess_kmh: number
+  photo_status: 'saved' | 'disabled' | 'expired' | 'missing' | 'failed'
+}
+export interface PassagePage {
+  items: PassageRow[]; page: number; page_size: number
+  sources: { source_code: string; source_name: string }[]
+  totals: { total: number; normal: number; overspeed: number; average: number | null; maximum: number | null; rate: number }
+}
 export interface ViolationRecord {
+  passage?: Pick<PassageRow, 'speed_kmh' | 'limit_kmh' | 'excess_kmh'>
+  photo_status?: PassageRow['photo_status']
   // Full-frame overlay only. The indexed person crops refer to output.annotations.
   non_violation_boxes?: Box[]
   overview_path?: string | null
@@ -365,7 +387,7 @@ export interface ViolationRecord {
     vest: boolean | null
   }[]
   id: string
-  record_type: 'violation_snapshot'
+  record_type: 'violation_snapshot' | 'vehicle_passage'
   source_code: string
   source_name: string
   source_type: 'file' | 'camera'

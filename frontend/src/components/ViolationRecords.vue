@@ -127,7 +127,8 @@ defineExpose({ open })
         <div :key="page" class="evidence-list">
           <button v-for="record in records" :key="record.id" type="button" class="evidence-record"
             :aria-pressed="selected.id === record.id" @click="selected = record">
-            <img :src="api.violationImage(baseUrl, record.id)" alt="" loading="lazy" />
+            <span v-if="record.photo_status && record.photo_status !== 'saved'">无照片</span>
+            <img v-else :src="api.violationImage(baseUrl, record.id)" alt="" loading="lazy" />
             <span><b>{{ record.source_name }}</b><time>{{ time(record) }}</time><small>{{ category(record) }}</small></span>
           </button>
         </div>
@@ -142,7 +143,7 @@ defineExpose({ open })
           <h3>{{ selected.source_code }} · {{ selected.source_name }}</h3>
           <time>{{ time(selected) }}</time>
           <span>{{ category(selected) }}</span>
-          <strong v-if="selected.increment_id === 'increment_004_vehicle_speed'">{{ selected.output.annotations[0]?.label }}</strong>
+          <strong v-if="selected.increment_id === 'increment_004_vehicle_speed'">{{ selected.output.annotations[0]?.label || (selected.passage ? '区间 ' + selected.passage.speed_kmh + ' km/h · 限速 ' + selected.passage.limit_kmh + ' · 超 ' + selected.passage.excess_kmh + ' km/h' : '') }}</strong>
           <label v-else class="evidence-green-toggle">
             <input v-model="showGreenBoxes" type="checkbox" />
             未违规人员绿框
@@ -151,6 +152,10 @@ defineExpose({ open })
         <p v-if="selected.increment_id !== 'increment_004_vehicle_speed' && showGreenBoxes && !selected.non_violation_boxes?.length" class="evidence-green-note" role="status">
           {{ selected.non_violation_boxes ? '本帧未检测到其他人员' : '这条记录未保存其他人员的位置，无法显示绿框' }}
         </p>
+        <p v-if="selected.photo_status && selected.photo_status !== 'saved'" class="evidence-empty">
+          {{ selected.photo_status === 'expired' ? '照片已按保留期限清理' : selected.photo_status === 'disabled' ? '本次通行仅记录数据' : '本次通行未取得有效照片' }}
+        </p>
+        <template v-else>
         <div class="evidence-frame">
           <a :href="api.violationImage(baseUrl, selected.id)" target="_blank" rel="noreferrer" aria-label="查看完整违规帧原图"
              :style="{ aspectRatio: selected.width / selected.height, width: 'min(100%, ' + 46 * selected.width / selected.height + 'vh)' }">
@@ -174,6 +179,7 @@ defineExpose({ open })
           </a>
         </div>
         <p v-else>这条记录没有可用的对象位置。</p>
+        </template>
       </section>
     </div>
   </dialog>

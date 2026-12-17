@@ -713,7 +713,7 @@ export function useWorkbench() {
           releaseUnused()
           if (packet.reason === 'eof' && task.outputs?.increment_001_ppe) {
             const status = task.outputs.increment_001_ppe.inspection?.status
-            notify(status === 'incomplete' || status === 'collecting' ? '播放结束，最后一次巡检未完成' : '视频已播放完成')
+            notify(status === 'incomplete' || status === 'collecting' ? '播放结束，最后一轮着装检测未完成' : '视频已播放完成')
           }
           else if (packet.reason === 'eof') notify(task.hasSeek || task.startPosition ? '已分析至视频末尾，跳过的部分未计入分析' : '视频已完整分析，全部帧处理完成')
           return
