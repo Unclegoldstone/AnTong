@@ -186,3 +186,75 @@ class AttireReviewTests(unittest.TestCase):
             self.assertIn(response.status_code, (400, 404, 422))
         self.assertEqual(self.store.query()['pending_people'], 0)
         self.assertEqual(self.store.query(pending_only=True)['total'], 0)
+
+    def test_review_navigation_crosses_pages_and_breaks_equal_times_by_id(self):
+        # All five records share SAVED. A partial review qualifies in both directions.
+        first, done, partial, untouched, last = sorted((self.save(i * 60000) for i in range(5)), reverse=True)
+        for index in (0, 1):
+            self.store.review_person(done, index, ['compliant'], 0)
+        self.store.review_person(partial, 0, ['no_vest'], 0)
+        with self.client() as client:
+            for anchor, move, expected in [
+                (first, 'next_pending', partial), (last, 'previous_reviewed', partial),
+                (partial, 'next_pending', untouched), (partial, 'previous_reviewed', done),
+                (first, 'previous_reviewed', None), (last, 'next_pending', None),
+            ]:
+                with self.subTest(anchor=anchor, move=move):
+                    result = client.get(BASE, params=dict(anchor_id=anchor, move=move, page_size=1)).json()
+                    self.assertEqual((result['total'], result['pending_records'], result['pending_people']), (5, 4, 7))
+                    if expected is None:
+                        self.assertIsNone(result['selected'])
+                    else:
+                        self.assertEqual(result['selected']['id'], expected)
+                        self.assertEqual(result['items'], [result['selected']])
+                        self.assertEqual(result['page'], [first, done, partial, untouched, last].index(expected) + 1)
+
+    def test_pending_navigation_can_revisit_a_hidden_review_and_preserves_filters(self):
+        def save_at(seconds, source='camera_001', timestamp=TIME):
+            entry = task()
+            entry.request.source_code = source
+            self.store.ocr = ocr(timestamp)
+            rid, = self.store.save(entry, self.frame, [inspection(seconds * 1000, violations=True)],
+                                   0, SAVED.replace('09:00:00', f'09:00:{seconds:02d}'))
+            return rid
+
+        done = save_at(4)
+        for index in (0, 1):
+            self.store.review_person(done, index, ['compliant'], 0)
+        # Both intervening records would qualify but are outside the active filters.
+        for other in (save_at(3, 'camera_002'), save_at(2, timestamp='2026-10-21T08:48:21')):
+            self.store.review_person(other, 0, ['no_helmet'], 0)
+        pending = save_at(1)
+        filters = dict(source='camera_001', date=TIME[:10], category='improper_attire',
+                       increment='increment_001_ppe', pending_only=True)
+        with self.client() as client:
+            for anchor, move, target in [(done, 'next_pending', pending), (pending, 'previous_reviewed', done)]:
+                result = client.get(BASE, params=dict(filters, anchor_id=anchor, move=move)).json()
+                self.assertEqual(result['selected'], self.store.get(target)[0])
+                self.assertEqual([item['id'] for item in result['items']], [pending])
+                self.assertEqual((result['total'], result['pending_people']), (1, 2))
+            for index in (0, 1):
+                self.store.review_person(pending, index, ['no_vest'], 0)
+            empty = client.get(BASE, params=dict(filters, anchor_id=pending, move='previous_reviewed')).json()
+            self.assertEqual(empty['items'], [])
+            self.assertEqual(empty['selected']['id'], done)
+
+    def test_history_navigation_uses_detection_date_task_and_inspection_order(self):
+        ids = [self.save(i*60000) for i in range(3)]
+        self.save(source='camera_002')
+        history = self.store.inspections(source='camera_001')
+        first, middle, last = [row['violation_id'] for row in history['items']]
+        self.assertCountEqual(ids, [first, middle, last])
+        for i in (0, 1):
+            self.store.review_person(middle, i, ['compliant'], 0)
+        path = BASE + '/inspections/neighbor'
+        with self.client() as client:
+            q = dict(anchor_id=first, move='next_pending', source='camera_001',
+                     date=SAVED[:10], task_id='camera_001-task')
+            self.assertEqual(client.get(path, params=q).json()['id'], last)
+            self.assertIsNone(client.get(path, params=dict(q, date=TIME[:10])).json())
+            self.assertIsNone(client.get(path, params=dict(q, task_id='other')).json())
+            q.update(anchor_id=last, move='previous_reviewed')
+            self.assertEqual(client.get(path, params=q).json()['id'], middle)
+            for invalid in [dict(move='next_pending'), dict(anchor_id=first), dict(q, move='unknown')]:
+                self.assertEqual(client.get(BASE, params=invalid).status_code, 422)

@@ -1,3 +1,4 @@
+import type { HistoryFilters, ReviewMove } from './attireReview'
 import type { ServerTask } from './backgroundTasks'
 import type { SavedInput } from './inputPersistence'
 import type { Increment, Settings, Source, IncrementOutput, DisplaySettings, VideoExportJob, ViolationRecord, ReviewLabel, InspectionPage, PassageFilters, PassagePage, PassageGate } from './types'
@@ -52,14 +53,17 @@ export const api = {
   speakerJob: (base: string, id: string) => request<SpeakerJob>(base, '/api/v1/speakers/jobs/' + encodeURIComponent(id)),
   taskSpeaker: (base: string, id: string) => request<SpeakerJob | null>(base, '/api/v1/speakers/tasks/' + encodeURIComponent(id)),
   prepare,
-  inspections: (base: string, filters: {source: string; date: string; task_id: string; page: number}) =>
+  inspections: (base: string, filters: HistoryFilters & { page: number }) =>
     request<InspectionPage>(base, '/api/v1/violations/inspections?' + new URLSearchParams({
       source: filters.source, date: filters.date, task_id: filters.task_id, page: String(filters.page), page_size: '30',
     })),
+  inspectionNeighbor: (base: string, filters: HistoryFilters, anchor_id: string, move: ReviewMove) =>
+    request<ViolationRecord | null>(base, '/api/v1/violations/inspections/neighbor?' +
+      new URLSearchParams({ ...filters, anchor_id, move })),
   violationOverview: (base: string, id: string) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/overview',
   violationPerson: (base: string, id: string, index: number) => base.replace(/\/$/,'')+'/api/v1/violations/'+encodeURIComponent(id)+'/people/'+index,
-  violations: (base: string, filters: {source: string; date: string; increment: string; category: string; page: number; pending_only?: boolean}) =>
-    request<{ items: ViolationRecord[]; total: number; pending_people: number; pending_records: number }>(
+  violations: (base: string, filters: {source: string; date: string; increment: string; category: string; page: number; pending_only?: boolean; anchor_id?: string; move?: ReviewMove}) =>
+    request<{ items: ViolationRecord[]; page: number; selected?: ViolationRecord | null; total: number; pending_people: number; pending_records: number }>(
       base, '/api/v1/violations?' + new URLSearchParams(Object.entries(filters).map(([key, value]) => [key, String(value)]))),
   reviewPerson: (base: string, id: string, index: number, labels: ReviewLabel[], revision: number) =>
     request<ViolationRecord>(base, '/api/v1/violations/' + encodeURIComponent(id) + '/people/' + index + '/review', {

@@ -2,10 +2,11 @@
 import { computed, onMounted, ref } from 'vue'
 import { ChevronLeft, ChevronRight, RefreshCw } from 'lucide-vue-next'
 import { api } from '../api'
+import type { HistoryFilters } from '../attireReview'
 import type { InspectionPage, ViolationRecord } from '../types'
 
 const props = defineProps<{ baseUrl: string }>()
-const emit = defineEmits<{ evidence: [record: ViolationRecord] }>()
+const emit = defineEmits<{ evidence: [record: ViolationRecord, filters: HistoryFilters] }>()
 const filters = ref({ source: '', date: '', task_id: '' })
 const result = ref<InspectionPage>()
 const pages = computed(() => Math.max(1, Math.ceil((result.value?.total || 0) / (result.value?.page_size || 30))))
@@ -38,7 +39,7 @@ async function viewEvidence(id: string) {
   busy.value = true
   error.value = ''
   try {
-    emit('evidence', await api.violation(props.baseUrl, id))
+    emit('evidence', await api.violation(props.baseUrl, id), { ...applied })
   } catch (e) {
     error.value = e instanceof Error ? e.message : '无法读取违规证据'
   } finally { busy.value = false }

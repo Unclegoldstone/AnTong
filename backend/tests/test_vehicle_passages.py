@@ -1,5 +1,6 @@
 """通行存储、查询、清理和共享照片回归。"""
 import csv
+import json
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
@@ -61,9 +62,14 @@ class PassageTests(TestCase):
         page = self.client.get(self.url,params={'page_size':1}).json()
         self.assertEqual(page['totals'],dict(total=2,normal=1,overspeed=1,average=33,maximum=36,rate=50))
         self.assertEqual(len(page['items']),1)
+        self.assertEqual(page['items'][0]['record_no'],2)
+        self.assertNotIn('target_id',page['items'][0])
+        older = self.client.get(self.url,params={'page_size':1,'page':2}).json()
+        self.assertEqual(older['items'][0]['record_no'],1)
         query = dict(start='2026-12-16T11:30',end='2026-12-16T11:31',source='north',
                      status='normal',direction='far_to_near')
         normal, = self.client.get(self.url,params=query).json()['items']
+        self.assertEqual(normal['record_no'],1)
         self.assertEqual(normal['speed_kmh'],30)
         self.assertEqual(normal['photo_status'],'saved')
         self.assertLess(normal['video_seconds'],normal['confirmation_seconds'])
@@ -76,6 +82,8 @@ class PassageTests(TestCase):
         self.assertGreater(green.sum(), 200)
         violation, = self.store.query()['items']
         self.assertEqual(violation['image_quality'],84)
+        self.assertEqual(violation['passage']['record_no'],2)
+        self.assertEqual(violation['id'],page['items'][0]['id'])
         self.assertEqual(self.client.get('/api/v1/violations/'+violation['id']+'/image').content,
                          self.archive.image(violation['id']).read_bytes())
         self.assertEqual(len(list(self.root.rglob('*.jpg'))),4)
@@ -99,6 +107,11 @@ class PassageTests(TestCase):
         csv_data = self.client.get(self.url+'/export.csv',params=query).content.decode('utf-8-sig')
         header,row = list(csv.reader(StringIO(csv_data)))
         self.assertEqual(row[0],normal['id'])
+        self.assertNotIn('车辆ID',header)
+        self.assertEqual(row[header.index('记录号')],'1')
+        csv_data = self.client.get(self.url+'/export.csv',params={'status':'overspeed'}).content.decode('utf-8-sig')
+        cols,over = list(csv.reader(StringIO(csv_data)))
+        self.assertEqual(over[cols.index('记录号')],'2')
         self.assertIn('入口视频位置(秒)',header)
         self.assertAlmostEqual(float(row[-3]),.24)
         self.assertAlmostEqual(float(row[-1]),3.6)
@@ -106,6 +119,44 @@ class PassageTests(TestCase):
         self.assertEqual(self.client.get(self.url,params=dict(start=query['end'],end=query['start'])).status_code,422)
         self.assertEqual(self.client.get(self.url,params=dict(direction='bad')).status_code,422)
         self.assertEqual(self.client.get(self.url+'/invalid/image').status_code,404)
+
+    def test_number_migration_restart_cleanup_and_rebuild(self):
+        # 模拟旧索引及没有记录号的旧版双图证据。两次任务使用相同的跟踪 ID。
+        self.drive(source='north')
+        self.drive(source='south')
+        expected = {}
+        originals = {}
+        with self.store.connect() as db:
+            for row in db.execute('SELECT id,source_code,metadata_path FROM passages').fetchall():
+                path = self.store.root/row['metadata_path']
+                data = json.loads(path.read_bytes())
+                data['passage'].pop('record_no')
+                number = 1 if row['source_code']=='south' else 2
+                expected[row['id']] = number
+                data['saved_at'] = f'2026-12-16T11:00:0{number}+08:00'
+                self.store.atomic_json(path,data)
+                originals[path] = path.read_bytes()
+                db.execute("UPDATE passages SET saved_at=?,summary=json_remove(summary,'$.record_no') WHERE id=?",
+                           (data['saved_at'],row['id']))
+            db.execute('DROP INDEX passage_number')
+            db.execute('ALTER TABLE passages DROP COLUMN record_no')
+
+        def check(store):
+            self.assertEqual({r['id']:r['record_no'] for r in store.passages.rows({})},expected)
+            for ident,number in expected.items():
+                self.assertEqual(store.get(ident)[0]['passage']['record_no'],number)
+
+        migrated = ViolationStore(self.store.root)
+        check(migrated)
+        self.assertTrue(all(p.read_bytes()==data for p,data in originals.items()))
+        self.drive('none')
+        latest, = [r for r in self.archive.rows({}) if r['id'] not in expected]
+        expected[latest['id']] = 3
+        check(ViolationStore(self.store.root))
+        migrated.passages.expire('north','test',datetime.fromisoformat('2099-01-01T00:00:00+08:00'))
+        check(migrated)
+        self.store.db.unlink()
+        check(ViolationStore(self.store.root))
 
     def test_empty_browser_filters_and_clear(self):
         filters = {'start':'','end':'','status':'','direction':'','source':''}
@@ -140,6 +191,7 @@ class PassageTests(TestCase):
     def test_legacy_single_image_and_rebuild(self):
         self.drive()
         data, path = self.store.get(self.store.query()['items'][0]['id'])
+        data['passage'].pop('record_no')
         photos = data.pop('photos')
         jpg = path.with_suffix('.jpg')
         (self.store.root/photos['entry']['image_path']).rename(jpg)
@@ -150,6 +202,8 @@ class PassageTests(TestCase):
         rebuilt = ViolationStore(self.store.root)
         row, = rebuilt.passages.query({})['items']
         self.assertNotIn('photos',row)
+        self.assertEqual(row['record_no'],1)
+        self.assertEqual(rebuilt.get(row['id'])[0]['passage']['record_no'],1)
         self.assertEqual(rebuilt.passages.image(row['id']),jpg)
         self.manager.evidence = rebuilt
         url = self.url+'/'+row['id']+'/image'

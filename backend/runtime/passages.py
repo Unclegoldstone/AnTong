@@ -72,33 +72,63 @@ class PassageArchive:
     def __init__(self, store):
         self.store = store
         with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             db.execute("""CREATE TABLE IF NOT EXISTS passages (
                 id TEXT PRIMARY KEY, source_code TEXT NOT NULL, source_name TEXT,
                 input_id TEXT, passed_at TEXT NOT NULL, saved_at TEXT NOT NULL,
                 speed_kmh REAL NOT NULL, overspeed INTEGER NOT NULL, direction TEXT NOT NULL,
                 photo_status TEXT NOT NULL, metadata_path TEXT UNIQUE, summary TEXT NOT NULL)""")
+            if 'record_no' not in {col['name'] for col in db.execute('PRAGMA table_info(passages)')}:
+                db.execute('ALTER TABLE passages ADD COLUMN record_no INTEGER')
+            db.execute('CREATE UNIQUE INDEX IF NOT EXISTS passage_number ON passages(record_no)')
+            self._number_legacy(db)
             db.execute('CREATE INDEX IF NOT EXISTS passages_time ON passages(passed_at, id)')
             db.execute('CREATE INDEX IF NOT EXISTS passages_source ON passages(source_code, passed_at)')
             db.execute('CREATE INDEX IF NOT EXISTS passages_cleanup ON passages(source_code,input_id,saved_at)')
+
+    @staticmethod
+    def _number_legacy(db):
+        # 重建时先恢复新 JSON 中的编号，再按保存时间给旧记录补号，不改写原始证据。
+        number = 0
+        rows = db.execute("""SELECT id FROM passages WHERE record_no IS NULL
+                             ORDER BY saved_at,id""").fetchall()
+        for row in rows:
+            number += 1
+            while db.execute('SELECT 1 FROM passages WHERE record_no=?', (number,)).fetchone():
+                number += 1
+            db.execute('UPDATE passages SET record_no=? WHERE id=?', (number,row['id']))
 
     def index(self, db, record, path):
         p = record['passage']
         summary = {k:record[k] for k in ('id','source_code','source_name','saved_at','photo_status','video_seconds')}
         summary.update(p)
+        number = p.get('record_no')
+        if number is not None:
+            # 合并多个目录时，重号的归档需要另行补号。
+            if type(number) is not int or not 0 < number < 2**63 or db.execute(
+                    'SELECT 1 FROM passages WHERE record_no=? AND id<>?', (number,record['id'])).fetchone():
+                number = None
         if 'photos' in record:
             summary['photos'] = {gate: {key: item.get(key) for key in
                 ('status', 'timestamp_ms', 'video_seconds', 'frame_id', 'timestamp')}
                 for gate, item in record['photos'].items()}
-        db.execute("""INSERT OR REPLACE INTO passages
+        db.execute("""INSERT INTO passages
             (id,source_code,source_name,input_id,passed_at,saved_at,speed_kmh,overspeed,direction,
-             photo_status,metadata_path,summary) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+             photo_status,metadata_path,summary,record_no) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET
+                source_code=excluded.source_code,source_name=excluded.source_name,input_id=excluded.input_id,
+                passed_at=excluded.passed_at,saved_at=excluded.saved_at,speed_kmh=excluded.speed_kmh,
+                overspeed=excluded.overspeed,direction=excluded.direction,photo_status=excluded.photo_status,
+                metadata_path=excluded.metadata_path,summary=excluded.summary,
+                record_no=COALESCE(passages.record_no,excluded.record_no)""",
             (record['id'], record['source_code'], record['source_name'], record['input_id'], p['passed_at'],
              record['saved_at'], p['speed_kmh'], int(p['overspeed']), p['direction'], record['photo_status'],
-             str(path.relative_to(self.store.root)), json.dumps(summary, ensure_ascii=False)))
+             str(path.relative_to(self.store.root)), json.dumps(summary, ensure_ascii=False), number))
         if p['overspeed']:
             self.store.index(db, record, path)
 
     def rebuild(self, db):
+        db.execute('BEGIN IMMEDIATE')
         for path in self.store.root.glob('vehicle_passages/*/*/*/*.json'):
             try:
                 record = json.loads(self.store.contained(path).read_text(encoding='utf-8'))
@@ -110,6 +140,7 @@ class PassageArchive:
                     self.index(db, record, path)
             except (OSError, KeyError, TypeError, ValueError):
                 continue
+        self._number_legacy(db)
 
     def expire(self, source, input_id, cutoff):
         # 只清理该输入源在本模块生成的同名 JPG，永不按 JSON 中的任意路径删除。
@@ -230,7 +261,7 @@ class PassageArchive:
         group = 'overspeed' if over else 'normal'
         folder = self.store.contained(f"vehicle_passages/{context['source_code']}/{date}/{group}")
         folder.mkdir(parents=True, exist_ok=True)
-        name = f"{passed_at:%H-%M-%S}_ID{int(p.target_id)}_{p.speed_kmh:.2f}_{ident}"
+        name = f"{passed_at:%H-%M-%S}_{p.speed_kmh:.2f}_{ident}"
         path = folder / (name+'.json')
         delta = round(max(0.,p.speed_kmh-p.limit_kmh),2)
         label = f'区间 {p.speed_kmh:.2f} km/h · 限速 {p.limit_kmh:g}'
@@ -244,13 +275,18 @@ class PassageArchive:
             increment_id=INCREMENT_ID, date=date, saved_at=occurred_at,
             timestamp={'source':'system_fallback','value':occurred_at} if not file_input else {'source':'unrecognized','value':None},
             video_seconds=media_ms/1000 if file_input else None, frame_id=out.frame_id,
-            tag=f'{p.target_id}-{p.speed_kmh:.2f}kmh', categories=['overspeed'] if over else [],
+            categories=['overspeed'] if over else [],
             output=evidence.model_dump(mode='json'), non_violation_boxes=[],
             photos=shots, image_format='jpg', image_quality=config.imageQuality,
             passage=dict(asdict(p), overspeed=over, excess_kmh=delta,
                 passed_at=passed_at.strftime('%Y-%m-%dT%H:%M:%S'), time_source=time_source,
                 confirmation_seconds=media_ms/1000 if file_input else None))
         with self.store.lock, self.store.connect() as db:
+            # 同一目录可能由多个摄像头和存储实例共享，先取得写锁再分配。
+            db.execute('BEGIN IMMEDIATE')
+            number = db.execute('SELECT COALESCE(MAX(record_no),0)+1 FROM passages').fetchone()[0]
+            record['passage']['record_no'] = number
+            record['tag'] = f'{number}-{p.speed_kmh:.2f}kmh'
             self._sync_photos(record,path)
             self.store.atomic_json(path, record)
             self.index(db, record, path)
@@ -290,6 +326,13 @@ class PassageArchive:
             args.append(int(status=='overspeed'))
         return (' WHERE '+' AND '.join(terms) if terms else ''), args
 
+    @staticmethod
+    def _row(row):
+        item = json.loads(row['summary'])
+        item['record_no'] = row['record_no']
+        item.pop('target_id', None)
+        return item
+
     def query(self, filters, page=1, page_size=30):
         where, args = self.filters(**filters)
         with self.store.connect() as db:
@@ -300,12 +343,13 @@ class PassageArchive:
                 ROUND(AVG(speed_kmh),2) AS average, MAX(speed_kmh) AS maximum FROM passages"""+where,args).fetchone())
             total = totals['total']
             totals.update(normal=total-totals['overspeed'], rate=round(100*totals['overspeed']/total,2) if total else 0)
-            items = [json.loads(r[0]) for r in db.execute('SELECT summary FROM passages'+where+
-                ' ORDER BY passed_at DESC,saved_at DESC,id DESC LIMIT ? OFFSET ?', [*args,page_size,(page-1)*page_size])]
+            items = [self._row(r) for r in db.execute('SELECT record_no,summary FROM passages'+where+
+                ' ORDER BY passed_at DESC,record_no DESC LIMIT ? OFFSET ?', [*args,page_size,(page-1)*page_size])]
         return dict(items=items,totals=totals,sources=sources,page=page,page_size=page_size)
 
     def rows(self, filters):
         where, args = self.filters(**filters)
         with self.store.connect() as db:
-            for row in db.execute('SELECT summary FROM passages'+where+' ORDER BY passed_at DESC,saved_at DESC,id DESC',args):
-                yield json.loads(row[0])
+            for row in db.execute('SELECT record_no,summary FROM passages'+where+
+                                  ' ORDER BY passed_at DESC,record_no DESC',args):
+                yield self._row(row)

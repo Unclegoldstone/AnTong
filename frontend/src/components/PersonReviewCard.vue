@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { reviewOptions, reviewChanged, reviewState, toggleReview } from '../attireReview'
+import { computed } from 'vue'
+import { reviewOptions, reviewState } from '../attireReview'
 import type { Annotation, PersonReview, ReviewLabel } from '../types'
 
 const props = defineProps<{
@@ -9,12 +9,11 @@ const props = defineProps<{
   box: Annotation
   review?: PersonReview | null
   busy: boolean
-  saving: boolean
+  draft?: ReviewLabel[]
   message?: string
 }>()
-const emit = defineEmits<{ save: [labels: ReviewLabel[]] }>()
-const labels = ref<ReviewLabel[]>([])
-const changed = computed(() => reviewChanged(labels.value, props.review))
+const emit = defineEmits<{ choose: [key: ReviewLabel] }>()
+const labels = computed(() => props.draft ?? props.review?.labels ?? [])
 const state = computed(() => reviewState(props.review))
 const status = { pending: '待复核', compliant: '复核合规', violation: '确认违规' }
 const initial = computed(() => {
@@ -24,11 +23,6 @@ const initial = computed(() => {
   if (attributes?.vest === false) missing.push('未穿安全服')
   return missing.join('、') || props.box.label || '疑似违规'
 })
-
-// 同帧其他人员保存后保留当前草稿。本人复核版本变化时，以服务端最新结论为准。
-watch(() => props.review?.revision, () => {
-  labels.value = [...(props.review?.labels ?? [])]
-}, { immediate: true })
 </script>
 
 <template>
@@ -36,21 +30,17 @@ watch(() => props.review?.revision, () => {
     <a :href="image" target="_blank" rel="noreferrer" :class="state">
       <img :src="image" :alt="'查看人员截图 ' + (index + 1)" loading="lazy" />
       <b>{{ index + 1 }}</b>
-      <span role="status">{{ status[state] }}</span>
+      <span role="status">{{ draft ? '保存中…' : status[state] }}</span>
     </a>
     <div class="algorithm">算法初筛　{{ initial }}</div>
     <div class="choices" role="group" :aria-label="'人员 ' + (index + 1) + ' 复核选项'">
       <label v-for="option in reviewOptions" :key="option.key"
              :class="{ green: option.key === 'compliant', checked: labels.includes(option.key) }">
-        <input type="checkbox" :checked="labels.includes(option.key)" :disabled="busy"
-               @change="labels = toggleReview(labels, option.key)" />
+        <input type="checkbox" :checked="labels.includes(option.key)" :disabled="busy || (labels.length === 1 && labels[0] === option.key)"
+               @change="emit('choose', option.key)" />
         {{ option.text }}
       </label>
     </div>
-    <button type="button" class="primary-button" :disabled="!labels.length || !changed || busy"
-            @click="emit('save', labels)">
-      {{ saving ? '正在保存…' : !review ? '保存复核' : changed ? '保存修改' : '已保存' }}
-    </button>
     <p v-if="message" role="alert">{{ message }}</p>
   </article>
 </template>
@@ -71,7 +61,6 @@ watch(() => props.review?.revision, () => {
 .choices .checked { border-color:var(--tone); color:var(--tone); background:var(--wine-light) }
 .choices .green.checked { background:#eaf8ef }
 .choices input[type=checkbox] { margin:0; padding:0; height:13px; width:13px; cursor:pointer; accent-color:var(--tone) }
-.person-review button { height:29px; width:100% }
-.person-review button:disabled { color:#756970; background:#f6f4f6; border-color:#ede7ea; opacity:1 }
+.choices label:has(input:disabled), .choices input:disabled { cursor:default }
 .person-review p[role=alert] { color:#9a192e; line-height:1.55; overflow-wrap:anywhere }
 </style>

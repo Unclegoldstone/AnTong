@@ -378,7 +378,7 @@ export interface GatePhoto {
 export type PassagePhotos = Record<PassageGate, GatePhoto>
 export interface PassageRow {
   photos?: PassagePhotos
-  id: string; source_code: string; source_name: string; target_id: string
+  id: string; source_code: string; source_name: string; record_no: number
   passed_at: string; time_source: 'ocr' | 'system'; confirmation_seconds: number | null
   video_seconds: number | null; direction: 'near_to_far' | 'far_to_near'
   distance_m: number; elapsed_s: number; speed_kmh: number; limit_kmh: number
@@ -394,7 +394,7 @@ export interface ViolationRecord {
   person_reviews?: (PersonReview | null)[]
   pending_people?: number
   photos?: PassagePhotos
-  passage?: Pick<PassageRow, 'passed_at' | 'speed_kmh' | 'limit_kmh' | 'excess_kmh'>
+  passage?: Pick<PassageRow, 'record_no' | 'passed_at' | 'speed_kmh' | 'limit_kmh' | 'excess_kmh'>
   photo_status?: PassageRow['photo_status']
   // Full-frame overlay only. The indexed person crops refer to output.annotations.
   non_violation_boxes?: Box[]

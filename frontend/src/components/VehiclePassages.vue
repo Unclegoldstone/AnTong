@@ -85,11 +85,11 @@ onMounted(() => load())
       </header>
       <div class="scroll" v-if="result?.items.length">
         <table>
-          <thead><tr><th>通行时间</th><th>输入源</th><th>车辆 ID</th><th>行驶方向</th><th>距离 / 用时</th><th>区间速度</th><th>限速</th><th>超出</th><th>状态</th><th>抓拍照片</th></tr></thead>
+          <thead><tr><th>通行时间</th><th>输入源</th><th>记录号</th><th>行驶方向</th><th>距离 / 用时</th><th>区间速度</th><th>限速</th><th>超出</th><th>状态</th><th>抓拍照片</th></tr></thead>
           <tbody><tr v-for="r in result.items" :key="r.id">
             <td>{{ r.passed_at.replace('T',' ') }}<small>{{ r.time_source === 'ocr' ? '画面时间' : '系统时间' }}<template v-if="r.confirmation_seconds != null"> · 视频 {{ r.confirmation_seconds.toFixed(2) }} s</template></small></td>
             <td :title="r.source_name">{{ r.source_name }}<small>{{ r.source_code }}</small></td>
-            <td>{{ r.target_id }}</td><td>{{ direction(r) }}</td>
+            <td>{{ r.record_no }}</td><td>{{ direction(r) }}</td>
             <td>{{ r.distance_m.toFixed(2) }} m<small>{{ r.elapsed_s.toFixed(3) }} s</small></td>
             <td><strong :class="r.overspeed ? 'over' : 'normal'">{{ r.speed_kmh.toFixed(2) }} km/h</strong></td>
             <td>{{ r.limit_kmh }} km/h</td><td>{{ r.overspeed ? '+' + r.excess_kmh.toFixed(2) + ' km/h' : '—' }}</td>
@@ -113,7 +113,7 @@ onMounted(() => load())
     <dialog ref="photo" class="modal zoom" @close="selected=undefined">
       <template v-if="selected">
         <div class="modal-heading">
-          <h2>{{ selected.source_name }} · 车辆 #{{ selected.target_id }} · {{ selected.speed_kmh.toFixed(2) }} km/h</h2>
+          <h2>{{ selected.source_name }} · 记录号 {{ selected.record_no }} · {{ selected.speed_kmh.toFixed(2) }} km/h</h2>
           <button class="icon-button" aria-label="关闭照片" @click="photo?.close()"><X :size="18"/></button>
         </div>
         <GatePhotos v-if="selected.photos" :key="selected.id" :base-url="baseUrl" :record-id="selected.id" :photos="selected.photos" />

@@ -118,7 +118,7 @@ A 栏支持独立输入源实例的添加、编辑、删除与内容绑定，同
 
 分析任务设置 `record_violations=true`。默认保存到 `outputs/bads/vehicle_passages/<源编号>/<通行日期>/<normal 或 overspeed>/`。抓拍模式 `all`、`overspeed`、`none` 分别表示全部、仅超速、只存数据。质量范围 1～100，保留天数 1～3650，清理默认关闭。通行与超速索引共享一份 JSON 及入口、出口两张 JPG，文件名分别以 `_entry.jpg`、`_exit.jpg` 结尾。
 
-- `GET /api/v1/vehicle-passages` 支持 source、start、end（现场本地时间）、status（normal / overspeed）、direction（near_to_far / far_to_near）、page、page_size。返回分页和全量匹配统计。
+- `GET /api/v1/vehicle-passages` 支持 source、start、end（现场本地时间）、status（normal / overspeed）、direction（near_to_far / far_to_near）、page、page_size。返回分页和全量匹配统计。记录号 `record_no` 在同一存储目录内从 1 递增，按保存顺序分配，旧通行记录按保存时间补号。超速记录的 `passage.record_no` 与之相同。图片接口仍使用 UUID `id`。
 - `GET /api/v1/vehicle-passages/export.csv` 使用相同筛选条件导出全部匹配记录。
 - `GET /api/v1/vehicle-passages/{id}/image` 可用 `?gate=entry` 或 `?gate=exit` 分别查看两端，加 `&download=true` 下载。省略 gate 时返回默认照片，兼容旧单图。照片未保存或已清理返回 404。
 

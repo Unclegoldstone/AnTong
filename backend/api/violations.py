@@ -12,11 +12,17 @@ from runtime.violation_store import ReviewConflict, crop_bounds
 router = APIRouter(prefix='/api/v1/violations', tags=['违规记录'])
 
 
+ReviewMove = Literal['next_pending', 'previous_reviewed']
+
+
 @router.get('')
 def records(source: str='', date: str='', increment: str='', category: str='',
             page: int=Query(default=1,ge=1), page_size: int=Query(default=30,ge=1,le=100),
-            pending_only: bool=False):
-    return manager.evidence.query(source,date,increment,category,page,page_size,pending_only=pending_only)
+            pending_only: bool=False, anchor_id: str='', move: ReviewMove | None=None):
+    if bool(anchor_id) != bool(move):
+        raise HTTPException(422, '切换记录时请同时指定当前记录和方向')
+    return manager.evidence.query(source,date,increment,category,page,page_size,pending_only=pending_only,
+                                  anchor_id=anchor_id, move=move)
 
 
 @router.get('/options')
@@ -29,6 +35,11 @@ def inspections(source: str='', date: str='', task_id: str='',
                 page: int=Query(default=1,ge=1), page_size: int=Query(default=30,ge=1,le=100)):
     """增量 1 着装检测记录。日期按任务本地采集日筛选，汇总覆盖符合条件的全部页。"""
     return manager.evidence.inspections(source,date,task_id,page,page_size)
+
+
+@router.get('/inspections/neighbor')
+def inspection_neighbor(anchor_id: str, move: ReviewMove, source: str='', date: str='', task_id: str=''):
+    return manager.evidence.inspection_neighbor(anchor_id, move, source, date, task_id)
 
 
 def load(record_id):

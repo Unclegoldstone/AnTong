@@ -31,7 +31,7 @@ def records(query=Depends(filters), page: int=Query(default=1,ge=1),
 def csv_rows(archive, query):
     buf = StringIO()
     writer = csv.writer(buf)
-    writer.writerow(['记录编号','源编号','输入源','通行时间','时间来源','视频确认位置(秒)','车辆ID','方向',
+    writer.writerow(['记录 UUID','源编号','输入源','通行时间','时间来源','视频确认位置(秒)','记录号','方向',
                      '距离(m)','用时(s)','区间速度(km/h)','限速(km/h)','超出(km/h)','状态','抓拍','入口抓拍时间','入口视频位置(秒)','出口抓拍时间','出口视频位置(秒)'])
     yield '\ufeff' + buf.getvalue()
     for row in archive.rows(query):
@@ -45,7 +45,7 @@ def csv_rows(archive, query):
             description = f"入口{status[entry['status']]} / 出口{status[exit_photo['status']]}"
         values = [row['id'], row['source_code'], row['source_name'], row['passed_at'].replace('T',' '),
                   '画面' if row['time_source']=='ocr' else '系统', row['confirmation_seconds'],
-                  row['target_id'], '近端到远端' if row['direction']=='near_to_far' else '远端到近端',
+                  row['record_no'], '近端到远端' if row['direction']=='near_to_far' else '远端到近端',
                   round(row['distance_m'],3), round(row['elapsed_s'],4), row['speed_kmh'], row['limit_kmh'],
                   row['excess_kmh'], '超速' if row['overspeed'] else '正常',
                   description, (entry.get('timestamp') or {}).get('value'), entry.get('video_seconds'),

@@ -756,7 +756,7 @@ function onMediaError() {
         <h2 id="inspection-title"><Clock3 :size="19" />增量 1 着装检测记录</h2>
         <button type="button" class="icon-button" aria-label="关闭着装检测记录" @click="inspectionDialog?.close()"><X :size="18" /></button>
       </div>
-      <InspectionHistory v-if="showingInspections" ref="inspectionHistory" :base-url="baseUrl" @evidence="violationRecords?.open($event)" />
+      <InspectionHistory v-if="showingInspections" ref="inspectionHistory" :base-url="baseUrl" @evidence="(record, filters) => violationRecords?.open(record, filters)" />
     </dialog>
     <dialog ref="passageDialog" class="modal inspection-history-modal" aria-labelledby="passage-title" @close="showingPassages = false">
       <div class="modal-heading">

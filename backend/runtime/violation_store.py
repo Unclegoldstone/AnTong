@@ -459,6 +459,11 @@ class ViolationStore:
         if record['id'] != record_id:
             raise KeyError('证据编号不匹配')
         record.pop('review', None)
+        if record.get('record_type') == 'vehicle_passage':
+            passage = db.execute('SELECT record_no FROM passages WHERE id=?', (record_id,)).fetchone()
+            if passage:
+                record['passage']['record_no'] = passage['record_no']
+                record['tag'] = f"{passage['record_no']}-{record['passage']['speed_kmh']:.2f}kmh"
         output = record['output']
         if record['increment_id'] == PPE:
             if record.get('inspection_summary'):
@@ -512,26 +517,75 @@ class ViolationStore:
                  datetime.now().astimezone().isoformat(timespec='seconds')))
             return self._read_record(db, record_id)[0]
 
-    def query(self, source='', date='', increment='', category='', page=1, page_size=30, pending_only=False):
+    @staticmethod
+    def _neighbor(db, matches, params, anchor_id, move, *, history=False):
+        # 优先按保存时间定位，同一时刻用各列表自身的 ID 排序。已审完的锚点可能已不可见。
+        if move == 'next_pending':
+            condition, relation, order = 'ppe_people > COALESCE(reviewed,0)', '<', 'DESC'
+        elif move == 'previous_reviewed':
+            condition, relation, order = 'reviewed > 0', '>', 'ASC'
+        else:
+            raise ValueError('不支持的复核方向')
+        key = 'inspections' if history else 'records'
+        record_id = 'records.id'
+        anchor = db.execute(f'SELECT {key}.saved_at, {key}.id {matches} AND {record_id}=?',
+                            [*params, anchor_id]).fetchone()
+        if not anchor:
+            return None
+        return db.execute(f'''SELECT {record_id} AS id, {key}.saved_at AS saved_at {matches}
+            AND {condition} AND ({key}.saved_at,{key}.id) {relation} (?,?)
+            ORDER BY {key}.saved_at {order}, {key}.id {order} LIMIT 1''',
+            [*params, *anchor]).fetchone()
+
+    def inspection_neighbor(self, anchor_id, move, source='', date='', task_id=''):
+        # 着装检测记录按检测日期和任务筛选，不能套用证据画面的 OCR 日期。
+        filters = {k:v for k,v in (('source_code', source), ('date', date), ('task_id', task_id)) if v}
+        where = ''.join(' AND inspections.' + k + '=?' for k in filters)
+        matches = f'''FROM inspections JOIN records ON records.id=json_extract(summary,'$.violation_id')
+            LEFT JOIN {_REVIEW_SUMMARY} ON record_id=records.id WHERE inspections.completed=1 {where}'''
+        with self.lock, self.connect(reviews=True) as db:
+            db.execute('BEGIN')
+            target = self._neighbor(db, matches, list(filters.values()), anchor_id, move, history=True)
+            return self._read_record(db, target['id'])[0] if target else None
+
+    def query(self, source='', date='', increment='', category='', page=1, page_size=30, pending_only=False,
+              anchor_id='', move=None):
         clauses, params = [], []
         for column,value in [('source_code',source),('date',date),('increment_id',increment)]:
             if value: clauses.append(column+'=?'); params.append(value)
         if category:
             clauses.append('EXISTS (SELECT 1 FROM json_each(records.categories) WHERE value=?)'); params.append(category)
-        if pending_only:
-            clauses.append('ppe_people > COALESCE(reviewed,0)')
-        where = (' WHERE '+' AND '.join(clauses)) if clauses else ''
-        matches = f'''FROM records LEFT JOIN {_REVIEW_SUMMARY} ON record_id=records.id {where}'''
+        scope = f'FROM records LEFT JOIN {_REVIEW_SUMMARY} ON record_id=records.id WHERE 1=1'
+        if clauses:
+            scope += ' AND ' + ' AND '.join(clauses)
+        matches = scope + (' AND ppe_people > COALESCE(reviewed,0)' if pending_only else '')
         with self.lock, self.connect(reviews=True) as db:
             db.execute('BEGIN')
             counts = db.execute(f'''SELECT COUNT(*) AS total,
                 COUNT(CASE WHEN ppe_people > COALESCE(reviewed,0) THEN 1 END) AS pending_records,
                 COALESCE(SUM(MAX(0,ppe_people-COALESCE(reviewed,0))),0) AS pending_people
                 {matches}''', params).fetchone()
+            target = None
+            if move:
+                target = self._neighbor(db, scope, params, anchor_id, move)
+                if target:
+                    # 用当前筛选的可见行定位目标页。仅看待复核时，已审记录仍可单独回看。
+                    preceding = db.execute(f'SELECT COUNT(*) {matches} AND (saved_at,id) > (?,?)',
+                                           [*params,target['saved_at'],target['id']]).fetchone()[0]
+                    page = preceding // page_size + 1
+                page = min(page, max(1, (counts['total'] + page_size - 1) // page_size))
             rows = db.execute(f'SELECT id {matches} ORDER BY saved_at DESC,id DESC LIMIT ? OFFSET ?',
                 [*params,page_size,(page-1)*page_size]).fetchall()
             items = [self._read_record(db, row['id'])[0] for row in rows]
-        return {'items':items, **dict(counts), 'page':page, 'page_size':page_size}
+            result = {'items':items, **dict(counts), 'page':page, 'page_size':page_size}
+            if move:
+                selected = None
+                if target:
+                    selected = next((item for item in items if item['id'] == target['id']), None)
+                    if selected is None:
+                        selected = self._read_record(db, target['id'])[0]
+                result['selected'] = selected
+            return result
 
     def inspections(self, source='', date='', task_id='', page=1, page_size=30):
         """未复核的初筛对象单列。行与跨页汇总使用同一查询，原始检测摘要保持不变。"""

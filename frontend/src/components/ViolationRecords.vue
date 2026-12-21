@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronLeft, ChevronRight, Expand, FolderOpen, RefreshCw, X } from 'lucide-vue-next'
 import { api, ApiError } from '../api'
-import { reviewState, reviewSummary } from '../attireReview'
+import { flushReviewEdits, reviewShortcut, reviewState, reviewSummary, toggleReview,
+  type HistoryFilters, type ReviewEdit, type ReviewMove } from '../attireReview'
 import GatePhotos from './GatePhotos.vue'
 import PersonReviewCard from './PersonReviewCard.vue'
 import type { Box, ReviewLabel, ViolationRecord } from '../types'
@@ -20,16 +21,20 @@ const total = ref(0)
 const pendingRecords = ref(0)
 const pendingPeople = ref(0)
 const loading = ref(false)
-const saving = ref<number | null>(null)
-const busy = computed(() => loading.value || saving.value != null)
-const reviewError = ref<{ index: number; message: string }>()
+const edits = ref(new Map<number, ReviewEdit>())
+const saving = computed(() => edits.value.size > 0)
+const busy = computed(() => loading.value || saving.value)
+const reviewErrors = ref<Record<number, string>>({})
 const reviewNotice = ref('')
 const ppe = 'increment_001_ppe'
 const isPPE = computed(() => selected.value?.increment_id === ppe)
 const allowPending = computed(() => (!filters.value.increment || filters.value.increment === ppe)
   && !['intrusion', 'overspeed'].includes(filters.value.category))
 const error = ref('')
-const single = ref(false)
+const historyFilters = ref<HistoryFilters>()
+const single = computed(() => !!historyFilters.value)
+const navigationHint = ref('')
+let afterSave: ReviewMove | undefined
 const greenBoxKey = 'antong:violations:showNonViolationBoxes'
 const showGreenBoxes = ref(false)
 try {
@@ -45,7 +50,10 @@ const categories: Record<string, string> = {
 }
 let requestId = 0
 let optionsRequestId = 0
-watch(() => selected.value?.id, () => { reviewError.value = undefined })
+watch(() => selected.value?.id, () => {
+  reviewErrors.value = {}
+  navigationHint.value = ''
+})
 
 function time(record: ViolationRecord) {
   if (record.photos && record.passage?.passed_at) return record.passage.passed_at.replace('T', ' ')
@@ -54,19 +62,38 @@ function time(record: ViolationRecord) {
   return record.saved_at.replace('T', ' ').slice(0, 19)
 }
 function category(record: ViolationRecord) {
-  return record.categories.map(key => categories[key] || key).join('、')
+  const label = record.categories.map(key => categories[key] || key).join('、')
+  return record.passage?.record_no ? label + ' · 记录号 ' + record.passage.record_no : label
 }
 function boxStyle([x1, y1, x2, y2]: Box) {
   return { left: x1 * 100 + '%', top: y1 * 100 + '%', width: (x2 - x1) * 100 + '%', height: (y2 - y1) * 100 + '%' }
 }
-async function load(nextPage = 1, updateOptions = false): Promise<void> {
+function onReviewKey(event: KeyboardEvent) {
+  if (!dialog.value?.open || !selected.value || !allowPending.value) return
+  const move = reviewShortcut(event)
+  if (!move) return
+  event.preventDefault()
+  if (event.repeat || loading.value) return
+  if (saving.value) {
+    afterSave = move
+    navigationHint.value = '正在保存，完成后切换…'
+    return
+  }
+  if (Object.keys(reviewErrors.value).length) {
+    navigationHint.value = '请先核对未保存的复核结果'
+    return
+  }
+  void load(page.value, false, true, move)
+}
+
+async function load(nextPage = 1, updateOptions = false, keepDetail = false, move?: ReviewMove): Promise<void> {
   const id = ++requestId
-  loading.value = true
+  loading.value = !keepDetail || !!move
+  navigationHint.value = ''
   reviewNotice.value = ''
   if (!allowPending.value) filters.value.pending_only = false
   error.value = ''
-  reviewError.value = undefined
-  const previous = selected.value?.id
+  if (!keepDetail) reviewErrors.value = {}
   if (updateOptions) {
     const optionsId = ++optionsRequestId
     void api.violationOptions(props.baseUrl).then(value => {
@@ -74,18 +101,49 @@ async function load(nextPage = 1, updateOptions = false): Promise<void> {
     }).catch(() => { /* 即使筛选选项不可用，仍然展示可读取的证据。 */ })
   }
   try {
-    const result = await api.violations(props.baseUrl, { ...filters.value, page: nextPage })
-    if (id !== requestId) return
-    const last = Math.max(1, Math.ceil(result.total / 30))
-    if (nextPage > last) return load(last)
-    records.value = result.items
-    total.value = result.total
-    pendingRecords.value = result.pending_records
-    pendingPeople.value = result.pending_people
-    page.value = nextPage
-    selected.value = result.items.find(record => record.id === previous) || result.items[0]
+    const anchor = selected.value?.id
+    let target: ViolationRecord | null | undefined
+    if (move && anchor && historyFilters.value) {
+      target = await api.inspectionNeighbor(props.baseUrl, historyFilters.value, anchor, move)
+      if (id !== requestId) return
+    } else {
+      const result = await api.violations(props.baseUrl, {
+        ...filters.value, page: nextPage, ...(move ? { anchor_id: anchor, move } : {}),
+      })
+      if (id !== requestId) return
+      const last = Math.max(1, Math.ceil(result.total / 30))
+      if (!move && nextPage > last) return load(last, false, keepDetail)
+      records.value = result.items
+      total.value = result.total
+      pendingRecords.value = result.pending_records
+      pendingPeople.value = result.pending_people
+      page.value = result.page
+      // 仅刷新列表时保留已审详情，只有主动切换才选择其他记录。
+      const match = result.items.find(record => record.id === anchor)
+      selected.value = match ?? (keepDetail ? selected.value : result.items[0])
+      target = result.selected
+    }
+    if (move) {
+      if (target === undefined) throw new Error('请更新复核服务')
+      if (!target) {
+        navigationHint.value = move === 'next_pending' ? '没有下一条待复核记录' : '没有上一条已复核记录'
+        return
+      }
+      selected.value = target
+      await nextTick()
+      if (id !== requestId) return
+      dialog.value?.querySelector('.evidence-record[aria-pressed="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
   } catch (reason) {
     if (id !== requestId) return
+    if (move) {
+      navigationHint.value = '切换失败，请重试'
+      return
+    }
+    if (keepDetail) {
+      reviewNotice.value = '待复核列表刷新失败，请稍后刷新。'
+      return
+    }
     error.value = reason instanceof Error ? reason.message : '读取违规记录失败'
     records.value = []
     selected.value = undefined
@@ -94,46 +152,59 @@ async function load(nextPage = 1, updateOptions = false): Promise<void> {
     if (id === requestId) loading.value = false
   }
 }
-async function saveReview(index: number, labels: ReviewLabel[]) {
+async function chooseReview(index: number, key: ReviewLabel) {
   const record = selected.value
-  if (busy.value || !record || record.increment_id !== ppe || !labels.length) return
-  const id = requestId
-  const revision = record.person_reviews?.[index]?.revision ?? 0
-  reviewError.value = undefined
-  saving.value = index
-  try {
-    let updated: ViolationRecord
-    let conflict = false
-    try {
-      updated = await api.reviewPerson(props.baseUrl, record.id, index, labels, revision)
-    } catch (reason) {
-      if (!(reason instanceof ApiError) || reason.status !== 409) throw reason
-      conflict = true
-      updated = await api.violation(props.baseUrl, record.id)
-    }
-    if (id !== requestId) return
+  if (loading.value || !record || record.increment_id !== ppe) return
+  const review = record.person_reviews?.[index]
+  const current = edits.value.get(index)
+  const previous = current?.labels ?? review?.labels ?? []
+  const labels = toggleReview(previous, key)
+  if (labels === previous) return
+
+  if (!afterSave) navigationHint.value = ''
+  const running = saving.value
+  delete reviewErrors.value[index]
+  edits.value.set(index, { labels, revision: current?.revision ?? review?.revision ?? 0 })
+  if (running) return
+
+  // 同一帧的写入按顺序执行，避免整条记录的响应相互覆盖。
+  const id = ++requestId
+  const base = props.baseUrl
+  await flushReviewEdits(edits.value, async (person, edit) => {
+    const updated = await api.reviewPerson(base, record.id, person, edit.labels, edit.revision)
+    const saved = updated.person_reviews?.[person]
+    if (!saved) throw new Error('未收到复核结果')
     selected.value = updated
-    emit('reviewed')
-    // 其他人也可能在复核。以当前筛选条件重新查询跨页待审数量。
-    if (!single.value) await load(page.value)
-    if (conflict) {
-      if (selected.value?.id === record.id) {
-        reviewError.value = { index, message: '其他人已修改此项。已刷新最新结论，请重新核对。' }
-      } else {
-        reviewNotice.value = '其他人已完成这条记录的复核，本次修改未保存。可取消“只看待复核”查看最新结论。'
-      }
+    return saved
+  }, (person, reason) => {
+    reviewErrors.value[person] = reason instanceof ApiError && reason.status === 409
+      ? '其他人已修改此项，请核对最新结果后重新选择。'
+      : '未能确认保存结果，请核对后重选。'
+  })
+  if (id !== requestId) return
+  if (Object.keys(reviewErrors.value).length) {
+    afterSave = undefined
+    navigationHint.value = '请先核对未保存的复核结果'
+    // 已被其他人审完的记录会退出待复核列表，必须单独核对当前详情。
+    try {
+      const latest = await api.violation(base, record.id)
+      if (id !== requestId || selected.value?.id !== record.id) return
+      selected.value = latest
+    } catch {
+      if (id !== requestId || selected.value?.id !== record.id) return
+      reviewNotice.value = '暂时无法获取最新结果，请重新打开记录核对。'
+      return
     }
-  } catch (reason) {
-    if (id !== requestId) return
-    const detail = reason instanceof Error ? reason.message : '请检查后端连接'
-    reviewError.value = { index, message: '未能确认保存结果，请重试。' + detail }
-  } finally {
-    saving.value = null
   }
+  emit('reviewed')
+  const move = afterSave
+  afterSave = undefined
+  if (move || !single.value) void load(page.value, false, true, move)
 }
-function open(record?: ViolationRecord) {
+function open(record?: ViolationRecord, scope?: HistoryFilters) {
   reviewNotice.value = ''
-  single.value = !!record
+  navigationHint.value = ''
+  historyFilters.value = record ? (scope ?? { source: '', date: '', task_id: '' }) : undefined
   selected.value = record
   error.value = ''
   records.value = []
@@ -143,21 +214,26 @@ function open(record?: ViolationRecord) {
   filters.value = { ...defaults }
   options.value = { sources: [], dates: [], increments: [] }
   dialog.value?.showModal()
+  // 勾选后原复选框会变为禁用，浏览器可能把键盘焦点移回页面。
+  window.addEventListener('keydown', onReviewKey)
   if (!record) void load(1, true)
 }
 function closed() {
+  window.removeEventListener('keydown', onReviewKey)
+  afterSave = undefined
   requestId++
   optionsRequestId++
   loading.value = false
   records.value = []
   selected.value = undefined
 }
+onBeforeUnmount(() => window.removeEventListener('keydown', onReviewKey))
 defineExpose({ open })
 </script>
 
 <template>
   <dialog ref="dialog" aria-labelledby="violation-title" class="modal evidence-modal" :class="{ single }" @close="closed"
-          @cancel="saving != null && $event.preventDefault()">
+          @cancel="saving && $event.preventDefault()">
     <div class="modal-heading">
       <h2 id="violation-title">
         <FolderOpen :size="19" />违规记录
@@ -168,9 +244,14 @@ defineExpose({ open })
           </span>
         </template>
       </h2>
-      <button type="button" aria-label="关闭违规记录" class="icon-button" :disabled="saving != null" @click="dialog?.close()"><X :size="18" /></button>
+      <div v-if="selected && allowPending" class="review-shortcuts">
+        <span v-if="navigationHint" role="status">{{ navigationHint }}</span>
+        <span><kbd>↑</kbd> 上一条已复核</span>
+        <span><kbd>↓</kbd> 下一条待复核</span>
+      </div>
+      <button type="button" aria-label="关闭违规记录" class="icon-button" :disabled="saving" @click="dialog?.close()"><X :size="18" /></button>
     </div>
-    <fieldset v-if="!single" class="evidence-filters" :disabled="saving != null">
+    <fieldset v-if="!single" class="evidence-filters" :disabled="saving">
       <select v-model="filters.source" aria-label="输入源" @change="load()">
         <option value="">全部输入源</option>
         <option v-for="s in options.sources" :key="s.source_code" :value="s.source_code">{{ s.source_code }} · {{ s.source_name }}</option>
@@ -201,6 +282,7 @@ defineExpose({ open })
     <div v-else class="evidence-workspace" :aria-busy="busy">
       <section v-if="!single" class="evidence-browser" aria-label="违规记录列表">
         <div :key="page" class="evidence-list">
+          <p v-if="filters.pending_only && !records.length" class="evidence-empty" role="status">当前筛选范围内没有待复核的着装记录</p>
           <button v-for="record in records" :key="record.id" type="button" class="evidence-record"
             :aria-pressed="selected.id === record.id" :disabled="busy" @click="selected = record">
             <span v-if="record.photo_status && record.photo_status !== 'saved'">无照片</span>
@@ -254,13 +336,13 @@ defineExpose({ open })
             <Expand class="expand-frame" :size="17" />
           </a>
         </div>
-        <h4 v-if="isPPE">着装复核 <span>两项违规可多选，合规单选。请逐人保存。</span></h4>
+        <h4 v-if="isPPE">着装复核 <span>点击即自动保存。两项违规可同时选择，合规单选。</span></h4>
         <h4 v-else>违规对象截图 <span>{{ selected.output.annotations.length }}</span></h4>
         <div v-if="isPPE && selected.output.annotations.length" class="review-grid">
           <PersonReviewCard v-for="(box, index) in selected.output.annotations" :key="index"
             :index="index" :box="box" :image="api.violationPerson(baseUrl, selected.id, index)"
-            :review="selected.person_reviews?.[index]" :busy="busy" :saving="saving === index"
-            :message="reviewError?.index === index ? reviewError.message : ''" @save="saveReview(index, $event)" />
+            :review="selected.person_reviews?.[index]" :busy="loading" :draft="edits.get(index)?.labels"
+            :message="reviewErrors[index]" @choose="chooseReview(index, $event)" />
         </div>
         <div v-else-if="selected.output.annotations.length" class="evidence-people">
           <a v-for="(box, index) in selected.output.annotations" :key="box.id"
@@ -280,7 +362,16 @@ defineExpose({ open })
 .evidence-modal { width:min(1380px,96vw); max-width:96vw; height:92vh; max-height:92vh; padding:22px; overflow:auto }
 .evidence-modal[open], .evidence-browser { display:flex; flex-direction:column }
 .evidence-modal.single { width:min(980px,96vw) }
+.modal-heading { flex-wrap:wrap; gap:8px 14px }
 .modal-heading h2 { flex-wrap:wrap; row-gap:5px }
+.review-shortcuts { display:flex; align-items:center; gap:5px 14px; flex-wrap:wrap; margin-left:auto; color:#745e6b; font-size:12px }
+.review-shortcuts span { white-space:nowrap }
+.review-shortcuts [role=status] { color:var(--wine) }
+.review-shortcuts kbd { display:inline-block; text-align:center; min-width:21px; padding:2px 4px; border:1px solid var(--border); border-radius:4px; font:600 13px/1.2 sans-serif; color:var(--wine); background:#faf7f8 }
+@media(max-width:880px) {
+  .review-shortcuts { order:1; flex-basis:100% }
+  .modal-heading h2 { flex:1 }
+}
 .modal-heading h2 span, h4 span, time, nav { font-weight:400; font-size:12px; color:#877882 }
 .modal-heading h2 .pending-count { color:#955100; background:#fff5e1; border-radius:5px; padding:4px 9px; font-weight:500 }
 .pending-only { display:flex; align-items:center; gap:5px; padding:5px; font-size:12px; cursor:pointer }
